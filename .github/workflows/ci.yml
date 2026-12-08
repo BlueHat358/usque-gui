@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install system deps (pacman, Arch container)
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel git curl xz unzip zip \
+            rust go pkgconf gtk3 libxkbcommon wayland libx11 libxcursor \
+            libxrandr libxi mesa iproute2 nftables polkit systemd
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-${{ hashFiles('core/go.sum') }}
+
+      - name: Rust — check (dev profile, no compression)
+        run: cargo check --all-targets
+
+      - name: Rust — clippy is a gate, not a suggestion
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust — tests
+        run: cargo test
+
+      - name: Go core — vet, fmt, tests
+        working-directory: core
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...

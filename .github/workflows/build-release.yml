@@ -1,0 +1,69 @@
+name: Build RELEASE (compressed)
+
+# Release compression (strip, fat LTO, codegen-units=1, panic=abort) is
+# applied ONLY here, ONLY on version tags, and ONLY after ci.yml is green
+# on the same commit. Size budgets from PRD §9 are enforced as a gate.
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build-release:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install system deps (pacman, Arch container)
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel git curl xz unzip zip \
+            rust go pkgconf gtk3 libxkbcommon wayland libx11 libxcursor \
+            libxrandr libxi mesa iproute2 nftables polkit systemd
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust GUI + helper (RELEASE profile from Cargo.toml)
+        run: cargo build --release
+
+      - name: Build Go core (RELEASE, stripped)
+        working-directory: core
+        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o ../usque-core .
+
+      - name: Size budget gate (PRD §9 — fail loudly, never silently)
+        run: |
+          mkdir -p dist
+          cp target/release/usque-gui dist/
+          cp target/release/usque-helper dist/
+          cp usque-core dist/
+          {
+            echo "size-report ${GITHUB_REF_NAME} $(date -u +%FT%TZ)"
+            ls -l dist/
+          } | tee dist/size-report.txt
+          gui=$(stat -c%s dist/usque-gui)
+          helper=$(stat -c%s dist/usque-helper)
+          core=$(stat -c%s dist/usque-core)
+          fail=0
+          [ "$gui" -le 8388608 ] || { echo "GUI over 8 MiB budget: $gui"; fail=1; }
+          [ "$helper" -le 2097152 ] || { echo "helper over 2 MiB budget: $helper"; fail=1; }
+          [ "$core" -le 18874368 ] || { echo "core over 18 MiB budget: $core"; fail=1; }
+          total=$((gui + helper + core))
+          [ "$total" -le 26214400 ] || { echo "total over 25 MiB budget: $total"; fail=1; }
+          exit $fail
+
+      - name: Checksums
+        run: cd dist && sha256sum usque-gui usque-helper usque-core size-report.txt > SHA256SUMS
+
+      # AppImage (optional, M4): GitHub containers have no /dev/fuse, so
+      # appimagetool must be EXTRACTED and run via squashfs-root/AppRun.
+      # The desktop icon must exist at AppDir root AND in
+      # usr/share/icons/hicolor/256x256/apps/ or appimagetool fails.
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usque-gui-${{ github.ref_name }}
+          path: dist/

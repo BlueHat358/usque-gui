@@ -1,0 +1,24 @@
+# Rust / Go build output — build happens in GitHub Actions, never commit these
+/target/
+**/target/
+*.test
+*.out
+
+# Secrets — WARP account material must never enter git
+config.json
+wgcf-account.toml
+*.pem
+*.key
+.env
+
+# Diagnostics & local state
+usque-diagnostics*.zip
+journal.json
+*.log
+
+# Packaging leftovers
+squashfs-root/
+*.AppImage
+*.pkg.tar.*
+pkg/
+src/

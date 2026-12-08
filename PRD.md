@@ -1,0 +1,315 @@
+# PRD — Usque GUI untuk CachyOS (Core Diniboy, UI George)
+
+| Item | Isi |
+|---|---|
+| Versi PRD | 1.0 |
+| Tanggal | 9 Desember 2026 |
+| Pemilik | BlueHat |
+| Status | Draft untuk persetujuan — belum ada kode GUI yang ditulis |
+| Platform utama | Linux, CachyOS (Arch-based), Wayland, x86_64 |
+| Core | Fork `Diniboy1123/usque` (Go, MIT) |
+| Referensi UI | `GeorgeXie2333/usque-app` (Flutter, MIT) — tampilan & alur, bukan teknologinya |
+| Teknologi GUI | Rust + egui/eframe (renderer `glow`) |
+| Build | GitHub Actions (container Arch) — bukan build lokal |
+| Pelacakan | Git, satu repo, tag per milestone |
+
+---
+
+## 1. Latar Belakang
+
+BlueHat membutuhkan WARP gratis di CachyOS. Dua kandidat bernama "Usque" sudah diuji/dinilai:
+
+1. **Usque GUI George** (`GeorgeXie2333/usque-app`, Flutter + Rust agent/engine).
+   - Kelebihan: UI-nya disukai BlueHat — onboarding wizard, home hero, settings, diagnostics.
+   - Kegagalan terverifikasi di CachyOS BlueHat (4 Desember 2026):
+     - AppImage crash EGL karena library GTK/Wayland Ubuntu 22.04 yang dibundel (diperbaiki dengan wrapper host-first).
+     - TUN gagal stage 1 `PREFLIGHT/IO`: agent memverifikasi `/usr/sbin/nft`, padahal di Arch merged-usr `/usr/sbin` adalah symlink ke `bin` sehingga verifikasi trusted-parent gagal. Patch ke `/usr/bin/nft` terbukti melewati stage 1.
+     - TUN lalu gagal stage 2 `DNS_PROBE/NO_DNS_BACKEND`: `ResolvConfMode: foreign` ditolak backend Resolved, dan NetworkManager Mode `systemd-resolved` ditolak backend NM. Setup DNS CachyOS BlueHat (NM + systemd-resolved, `/etc/resolv.conf` file NM berisi `127.0.0.53`) tidak diterima agent George.
+     - Install service dari AppImage fork gagal karena manifest layanan bertanda tangan upstream tidak ikut dan fork tidak memegang kunci privat upstream.
+   - Kesimpulan: melanjutkan fork George berarti memelihara Flutter + agent Rust ~9.600 baris + sistem manifest bertanda tangan, untuk platform yang bukan target resminya.
+
+2. **Usque CLI Diniboy** (`Diniboy1123/usque`, Go, MIT, commit terverifikasi `6aa03fc97d12848dce34eedbd187fb1077b5d1ea`, 20 Juli 2026).
+   - Reimplementasi MASQUE (Connect-IP, RFC 9484). Mode: `register`, `enroll`, `socks`, `http-proxy`, `l4-socks`, `l4-http-proxy`, `nativetun`, `portfw`, `version`. Flag global `-c/--config` (default `config.json`).
+   - Butuh Go ≥ 1.26.3. Build resmi: `CGO_ENABLED=0 go build -ldflags="-s -w" .`
+   - `nativetun` (Linux/Windows) membuat device TUN tetapi **tidak memasang route apa pun**; route endpoint + default route adalah tanggung jawab pemanggil.
+   - Menyediakan hook `--on-connect` / `--on-disconnect` dengan env `USQUE_EVENT`, `USQUE_MODE`, `USQUE_IFACE`, `USQUE_IPV4`, `USQUE_IPV6`, `USQUE_ENDPOINT`.
+   - Fallback TCP/HTTP/2 tersedia (`--http2`, `endpoint_h2_v4` default `162.159.198.2`).
+   - Di AUR hanya ada CLI ini: `usque` 4.2.1-1 (source, nezu) dan `usque-bin` 4.2.1-1 (prebuilt, ftk), isinya hanya `/usr/bin/usque`. Tidak ada GUI George di AUR.
+   - Belum terbukti di jaringan BlueHat (QUIC/UDP 443 ke `162.159.198.1`, fallback HTTP/2, dan TUN manual belum dites).
+
+**Keputusan produk:** ambil yang terbaik dari keduanya — core MASQUE Diniboy yang kecil dan terpisah, UI/UX George yang disukai, ditulis ulang sebagai GUI Rust native Linux. Rust dipilih karena checker-nya di awal (borrow checker, `match` exhaustive, `Result` wajib ditangani) membuat kesalahan AI ketahuan saat compile, bukan saat runtime — dengan konsekuensi ukuran binary yang diatur lewat budget di §9.
+
+## 2. Tujuan
+
+1. Aplikasi desktop Linux (CachyOS/Wayland terlebih dahulu) untuk WARP gratis via MASQUE, dengan UI setara pengalaman George: onboarding, home Connect/Disconnect, mode VPN (TUN) dan Proxy, settings, diagnostics.
+2. Mode Proxy (SOCKS5/HTTP) bekerja tanpa root; mode TUN bekerja lewat helper privileged polkit dengan cleanup route/DNS yang terjamin.
+3. Build sepenuhnya di GitHub Actions agar SSD root 128 GB dan PC 30W BlueHat tidak menanggung folder `target/` Cargo (2–6 GB) dan panas build Rust.
+4. Setiap langkah terlacak di git dengan tag per milestone sehingga rollback selalu satu perintah.
+5. Versi dev sengaja **tanpa kompresi/optimasi ukuran** (simbol utuh, backtrace terbaca) agar AI dan manusia bisa mendiagnosis error; kompresi (strip, LTO, dll.) hanya diterapkan pada build release setelah semua gate verifikasi hijau.
+
+## 3. Non-Tujuan (v1)
+
+- Bukan fork Flutter George; tidak memelihara agent/engine/manifest George.
+- Tidak menulis ulang protokol MASQUE di Rust; Rust tidak menyentuh kriptografi MASQUE.
+- Fitur George berikut **ditunda** (bukan v1): chain proxy, VPN Gate, Proton VPN, scenarios, per-app proxy, geo-direct, ZeroTrust UI. Alasan: core Diniboy tidak menyediakannya dan v1 harus membuktikan TUN/DNS dulu.
+- Windows/macOS/Android bukan target v1 (arsitektur tidak boleh menghalanginya, tapi tidak diuji).
+- Bukan pengganti Throne untuk akun Xray berbayar; produk ini khusus WARP gratis.
+
+## 4. Pengguna & Kebutuhan
+
+Pengguna utama: BlueHat (CachyOS, Wayland, Ryzen 3 3200G, RAM 1×16 GB, iGPU Vega 8, SSD root 128 GB, HDD storage 500 GB, PC dibatasi 30W). Pengguna sekunder: pengguna Arch/CachyOS lain dengan masalah yang sama (AppImage George tidak jalan, DNS `foreign` ditolak).
+
+Kebutuhan yang dinyatakan BlueHat:
+- UI seperti George (disukai tampilannya).
+- Tracking git untuk rollback mudah.
+- Build via GitHub Actions untuk mengatasi storage.
+- Utamakan Linux (CachyOS).
+- Dev tanpa kompresi agar AI tahu kesalahannya; setelah semua OK baru kompresi.
+- Sebelum perubahan sistem sensitif (route/DNS/firewall), fungsi, risiko, backup, dan cara kembali harus jelas.
+
+## 5. Referensi UI George — yang Diadopsi
+
+Dari source `apps/usque_gui/lib/screens/` George (terverifikasi 9 Desember 2026), layar yang diadopsi untuk v1:
+
+| Layar George | Adopsi v1 | Catatan |
+|---|---|---|
+| `onboarding_screen.dart` (4 step) | Ya | 4 langkah: sambutan/terms, izin & install helper, register WARP, selesai. Step izin diadaptasi: polkit helper, bukan manifest George. |
+| `home_screen.dart` + `widgets/home/*` (hero, details, traffic, local proxies) | Ya | Hero Connect/Disconnect besar, status, mode VPN/Proxy, traffic naik/turun, alamat proxy lokal, kill switch status. |
+| `settings_screen.dart` | Ya | Bahasa (Indonesia/Inggris), tema gelap/terang, autostart, tray. |
+| `advanced_settings_screen.dart` (MTU, DNS v4/v6, transport) | Ya | MTU, DNS, transport QUIC vs HTTP/2, endpoint, port proxy. |
+| `diagnostics_screen.dart` | Ya | Stage kegagalan terbaca manusia, export diagnostic bundle (tanpa secret), log. |
+| `profiles_screen.dart` | Sederhana | Satu profil aktif di v1; multi-profil ditunda. |
+| `proxy_screen.dart` | Ya (digabung Home) | Toggle SOCKS5/HTTP, bind address, port, auth opsional. |
+| `network_quality_screen.dart` | Ditunda ke v1.1 | Ping/latensi dasar masuk Home; halaman kualitas penuh menyusul. |
+| `about_screen.dart` | Ya | Versi, lisensi MIT Diniboy + atribusi UI George, disclaimer tidak resmi. |
+| chain/vpngate/scenario/per-app/geo | Tidak (non-tujuan) | Lihat §3. |
+
+Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi samping/bawah sederhana), tema gelap default, ikon dari aset branding George hanya bila lisensinya mengizinkan (MIT, pertahankan atribusi); bila ragu, gambar ulang ikon sederhana sendiri.
+
+## 6. Arsitektur
+
+```
+┌────────────────────────────────────────────────────────┐
+│ usque-gui (Rust, egui/glow, user biasa)                │
+│  UI George-style · state machine · log viewer          │
+│  spawn/monitor core · bicara ke helper via socket      │
+└───────┬──────────────────────────────┬─────────────────┘
+        │ subprocess + status JSON     │ Unix socket (JSON)
+┌───────▼────────────────┐   ┌─────────▼──────────────────┐
+│ usque core (Go fork)   │   │ usque-helper (Rust, root   │
+│ register/enroll/socks/ │   │ via polkit, systemd)       │
+│ http-proxy/nativetun   │   │ route endpoint + default   │
+│ MASQUE QUIC / HTTP2    │   │ DNS per-link resolvectl    │
+│ config.json (0600)     │   │ journal pemulihan, cleanup │
+└────────────────────────┘   └────────────────────────────┘
+```
+
+### 6.1 Core Go (fork Diniboy)
+- Fork `Diniboy1123/usque` MIT; pertahankan `LICENSE.md` dan copyright Diniboy1123.
+- Patch seminimal mungkin, masing-masing commit terpisah agar mudah di-rebase ke upstream:
+  1. **Status mesin:** mode tunnel menulis status JSON per baris ke stdout (atau socket lokal): `{"event":"connected","mode":"nativetun","iface":"tun0","ipv4":"...","ipv6":"...","endpoint":"162.159.198.1"}` dan `disconnected`/`error` dengan kode. GUI tidak boleh menebak status dari teks log bebas.
+  2. **Path config XDG:** default `~/.config/usque-gui/config.json` bila `-c` tidak diberikan (tetap hormati `-c`).
+  3. **Redaksi log:** `private_key`, `license`, `access_token` tidak pernah ditulis ke log/status.
+- Tanpa patch protokol. Bila patch status ditolak upstream, patch tetap hidup di fork sebagai commit terpisah.
+- Alternatif yang dipertimbangkan dan ditolak untuk v1: embed core sebagai library Go di dalam GUI Go (satu bahasa). Ditolak karena GUI Rust dipilih demi checker; IPC subprocess + JSON cukup dan batasnya bersih.
+
+### 6.2 GUI Rust
+- egui/eframe renderer **`glow`** (bukan `wgpu`, demi ukuran binary), Wayland native, satu binary.
+- State machine eksplisit, exhaustive:
+  `Disconnected | Registering | Connecting{mode} | Connected{mode,since} | Disconnecting | Error{stage,detail} | CleanupFailed{detail}`.
+  Setiap transisi hanya lewat satu fungsi `transition()`; `match` tanpa wildcard untuk state.
+- GUI tidak pernah jalan sebagai root dan tidak pernah meminta password sudo di terminal; kebutuhan root hanya lewat helper polkit.
+- Tray icon (StatusNotifier) dan notifikasi desktop; autostart opsional via `.desktop` di `~/.config/autostart`.
+- Bahasa UI: Indonesia default, Inggris tersedia.
+
+### 6.3 Helper privileged (Rust)
+- Binary terpisah `usque-helper`, diinstall ke `/usr/lib/usque-gui/usque-helper`, dijalankan systemd sebagai root, diotorisasi polkit action `id.bluehat.usque-gui.helper` (auth_admin_keep untuk start/stop TUN).
+- Tugasnya hanya empat:
+  1. **Snapshot** state awal: `ip route`, `ip -6 route`, gateway fisik, `resolvectl status`, link DNS. Tulis journal pemulihan ke `/var/lib/usque-gui/journal.json` sebelum mengubah apa pun.
+  2. **Apply:** host route endpoint (`<endpoint>/32` dan v6 bila ada) lewat gateway fisik, default route lewat TUN, DNS per-link via `resolvectl dns <tun> 1.1.1.1 1.0.0.1` + `resolvectl domain <tun> ~.`. **Tidak pernah menimpa `/etc/resolv.conf`** dan tidak menolak mode `foreign` — justru mode itu yang harus didukung (pelajaran stage 2 George).
+  3. **Cleanup:** hapus route/DNS yang dipasang, pulihkan snapshot, hapus journal. Cleanup wajib jalan pada disconnect normal, core crash, GUI crash, helper restart (baca journal), dan shutdown.
+  4. **Kill switch (opsional, default OFF):** bila diaktifkan, nftables table khusus `usque_gui` memblokir egress non-TUN selama TUN aktif; path nft di-resolve saat runtime (`/usr/bin/nft` di Arch merged-usr), bukan hardcode `/usr/sbin/nft`.
+- Helper memvalidasi pemanggil (UID dari socket peer credentials), hanya menerima perintah dari enum tertutup, dan tidak menerima path/argumen bebas dari GUI.
+- Deteksi konflik: bila ada TUN lain aktif (mis. `throne-tun`), helper menolak start TUN dengan pesan jelas, bukan menimpa route.
+
+### 6.4 Config & secret
+- `~/.config/usque-gui/config.json` izin `0600`, direktori `0700`.
+- UI tidak pernah menampilkan `private_key`/`access_token`/`license`; export backup adalah salinan file dengan peringatan eksplisit, bukan teks di layar.
+- `.gitignore` wajib mengecualikan `config.json`, `*.toml` akun, diagnostic bundle, dan folder `target/`.
+
+## 7. Kebutuhan Fungsional
+
+| ID | Kebutuhan | Prioritas |
+|---|---|---|
+| F1 | Onboarding 4 langkah: terms → cek/install helper (polkit) → register WARP → selesai | Must |
+| F2 | Register: buat akun WARP via core `register`, simpan config 0600, tampilkan status tanpa secret | Must |
+| F3 | Enroll/refresh config dengan backup otomatis sebelum menimpa | Should |
+| F4 | Mode Proxy SOCKS5 (default bind `127.0.0.1:1080`, bisa diubah, auth opsional) tanpa root | Must |
+| F5 | Mode Proxy HTTP CONNECT (default `127.0.0.1:8000`) tanpa root | Should |
+| F6 | Mode L4 SOCKS/HTTP (TCP-only) sebagai opsi hemat resource | Should |
+| F7 | Mode TUN: connect/disconnect via helper, route + DNS per-link, cleanup terjamin | Must |
+| F8 | Transport QUIC default, fallback HTTP/2 (`--http2`) otomatis ditawarkan bila QUIC gagal | Must |
+| F9 | Home: hero Connect/Disconnect, mode, status stage, traffic, proxy lokal, kill switch status | Must |
+| F10 | Settings: MTU, DNS v4/v6, transport, endpoint, port proxy, autostart, tray, bahasa, tema | Must |
+| F11 | Diagnostics: stage kegagalan terbaca, log viewer, export bundle tanpa secret | Must |
+| F12 | Deteksi TUN lain (Throne) dan penolakan TUN dengan pesan jelas | Must |
+| F13 | Kill switch nftables opsional, default OFF | Could |
+| F14 | Pemeriksaan `warp=on` via `https://www.cloudflare.com/cdn-cgi/trace` setelah connect | Must |
+| F15 | Notifikasi desktop saat connect/disconnect/error | Should |
+
+## 8. Kebutuhan Non-Fungsional
+
+- **Platform:** CachyOS/Arch x86_64, Wayland dan X11, systemd, NetworkManager + systemd-resolved (termasuk `ResolvConfMode: foreign`), iproute2, polkit, nftables (hanya untuk kill switch).
+- **Kinerja:** GUI idle < 1% CPU; traffic counter update 1 detik; connect proxy < 5 detik pada jaringan normal (target, bukan jaminan — tergantung jaringan).
+- **Keamanan:** helper root permukaan sekecil mungkin; tidak ada shell bebas; validasi input enum; journal pemulihan; secret tidak masuk log/git/diagnostic.
+- **Privasi:** tidak ada telemetri; satu-satunya request jaringan adalah WARP MASQUE dan cek trace Cloudflare atas aksi pengguna.
+- **Aksesibilitas:** navigasi keyboard penuh, kontras tema gelap/terang layak, teks dapat diskalakan.
+
+## 9. Budget Ukuran & Profil Build
+
+Konsekuensi Rust adalah binary bengkak; budget ini adalah pagarnya. CI gagal bila budget terlampaui.
+
+| Komponen | Budget release (stripped) |
+|---|---|
+| `usque-gui` (egui glow) | ≤ 8 MiB |
+| `usque-helper` | ≤ 2 MiB |
+| `usque` core Go (`-ldflags="-s -w"`) | ≤ 18 MiB |
+| Total paket terinstall | ≤ 25 MiB |
+
+Referensi terukur: egui stripped 10,5 MiB dan iced 8,5 MiB pada benchmark aplikasi mini Juli 2026 tanpa tuning LTO; `glow` mengurangi ukuran signifikan dibanding `wgpu`; `strip` memangkas 50–70%, LTO 10–20%, `codegen-units=1` 5–10%, `panic="abort"` 5–10%, `opt-level="z"` 15–40%. Budget 8 MiB untuk GUI dinilai realistis dengan profile release di bawah, dan wajib dibuktikan oleh laporan ukuran CI pada milestone pertama — bila tidak tercapai, budget direvisi secara eksplisit di PRD, bukan diam-diam dilanggar.
+
+### 9.1 Profile DEV — tanpa kompresi (default selama pengembangan)
+
+Tujuan: AI dan manusia melihat error apa adanya. Simbol utuh, backtrace terbaca, overflow tertangkap.
+
+```toml
+[profile.dev]
+debug = 2
+strip = "none"
+lto = false
+codegen-units = 16
+panic = "unwind"
+overflow-checks = true
+incremental = true
+```
+
+- Build dev: `cargo build` (Rust) dan `go build` tanpa `-ldflags="-s -w"` (Go, simbol utuh, `go vet` + race detector pada test).
+- Runtime dev: `RUST_BACKTRACE=1`, log level `debug`, status JSON core dicetak penuh.
+- Artifact dev dari GitHub Actions diberi nama `usque-gui-dev-<sha>` dan menyertakan laporan ukuran + log test.
+
+### 9.2 Profile RELEASE — kompresi hanya setelah semua gate hijau
+
+Diterapkan hanya pada tag release, setelah gate §11 lulus pada commit yang sama.
+
+```toml
+[profile.release]
+opt-level = "s"        # uji "z" bila budget belum tercapai; catat dampak kecepatan
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+debug = false
+```
+
+- Go release: `CGO_ENABLED=0 go build -ldflags="-s -w"`.
+- UPX **tidak** dipakai secara default (memperlambat start, memicu false-positive antivirus, menyulitkan diagnosis); hanya bila budget gagal dan dicatat sebagai keputusan eksplisit.
+- Setiap release menyertakan `size-report.txt` (ukuran tiap binary sebelum/sesudah strip) dan checksum SHA256.
+
+## 10. Git & Rollback
+
+- Satu repo GitHub: `BlueHat358/usque-gui` (baru; bukan fork George, bukan fork Diniboy secara langsung — core Go masuk sebagai subtree/submodule? Keputusan: **fork terpisah** `BlueHat358/usque` untuk core, dan repo GUI menunjuknya sebagai git submodule yang dipin ke commit. Alasan: rebase patch core ke upstream bersih, dan rollback GUI tidak menyeret core.)
+  - Alternatif submodule yang ditolak: vendor salinan core (mudah basi). Submodule dipin + Dependabot/manual bump per milestone.
+- Branch: `main` (selalu hijau CI), `dev` (integrasi), `feature/<nama>`, `fix/<nama>`. Merge ke `main` hanya via PR dengan CI hijau.
+- Commit: Conventional Commits (`feat:`, `fix:`, `chore:`, `docs:`), satu perubahan logis per commit.
+- Tag per milestone: `m0-cli-verified`, `m1-proxy-gui`, `m2-tun-helper`, `m3-ui-parity`, `v0.1.0`, dst. Tag adalah rollback point resmi.
+- Rollback:
+  - Kode: `git revert <sha>` untuk commit buruk (riwayat tetap jujur); `git checkout <tag>` untuk kembali ke milestone.
+  - Rilis: GitHub Release lama tetap tersedia; pengguna bisa memasang paket versi sebelumnya (`pacman -U`).
+  - State sistem: helper journal (§6.3) adalah rollback runtime; uninstall mengembalikan route/DNS dan menghapus unit/polkit.
+- PRD ini ikut ter-version di repo (`PRD.md`); perubahan keputusan mengubah PRD dalam commit yang sama dengan kode yang mengimplementasikannya.
+
+## 11. GitHub Actions — Build & Gate Verifikasi
+
+Semua build di cloud. Lokal hanya edit + `cargo check` ringan bila perlu (atau tidak sama sekali).
+
+| Workflow | Trigger | Isi | Artifact |
+|---|---|---|---|
+| `ci.yml` | push & PR | container `archlinux:latest`; pacman deps; `cargo check --all-targets`, `cargo clippy -- -D warnings`, `cargo test`, `go vet ./...`, `go test ./...`, `gofmt -l` | log saja |
+| `build-dev.yml` | push ke `dev`, manual | profile DEV (§9.1) tanpa strip/LTO; laporan ukuran; `cargo-bloat` ringkas | `usque-gui-dev-<sha>.tar.zst` |
+| `build-release.yml` | tag `v*` | profile RELEASE (§9.2); size budget gate §9; PKGBUILD build via makepkg; AppImage opsional (appimagetool hasil extract, tanpa FUSE) | paket `.pkg.tar.zst`, AppImage, `SHA256SUMS`, `size-report.txt` |
+
+Pelajaran build Arch sebelumnya yang wajib masuk workflow:
+- Dependensi container via **pacman**, termasuk `unzip zip xz curl` (Flutter dulu gagal tanpanya; Rust/Go butuh `curl`/`xz` untuk toolchain).
+- appimagetool di container GitHub tidak punya `/dev/fuse`: **extract dulu** (`--appimage-extract`), jalankan `squashfs-root/AppRun`.
+- Ikon desktop wajib disalin ke root AppDir dan `usr/share/icons/hicolor/256x256/apps/` atau appimagetool gagal.
+- Cache: `Swatinem/rust-cache` + cache Go module; key berdasarkan `Cargo.lock`/`go.sum`.
+- Pin toolchain: Rust stable dipin di `rust-toolchain.toml`, Go ≥ 1.26.3 dipin di `go.mod`/setup-go.
+
+**Aturan gate (anti checklist tanpa bukti):** tidak ada milestone yang dinyatakan selesai tanpa bukti yang terlampir di PR/commit: output `cargo check`/`clippy`/`test` hijau, laporan ukuran, dan untuk TUN bukti tes §12. Klaim "sudah jalan" tanpa bukti dianggap belum selesai.
+
+## 12. Rencana Tes
+
+| Level | Tes | Bukti yang wajib ada |
+|---|---|---|
+| Unit Rust | state machine transitions, parsing status JSON, validasi perintah helper, journal apply/cleanup (mock `ip`/`resolvectl`) | `cargo test` hijau di CI |
+| Unit Go | patch status JSON, redaksi secret, config XDG | `go test ./...` hijau |
+| Integrasi proxy | jalankan core `socks`, `curl -x socks5://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace` harus `warp=on` | output trace terlampir |
+| Integrasi TUN (VM CachyOS) | snapshot route/DNS → connect → trace `warp=on` → DNS leak check → disconnect → route/DNS kembali persis snapshot | diff snapshot sebelum/sesudah kosong |
+| Cleanup paksa | `kill -9` GUI, `kill -9` core, restart helper di tengah TUN; route/DNS harus pulih via journal | log journal + diff snapshot kosong |
+| Konflik | Throne TUN aktif → start TUN harus ditolak dengan pesan jelas | screenshot/log penolakan |
+| Jaringan | QUIC diblokir (simulasi) → tawaran fallback HTTP/2 bekerja; IPv6 on/off; ganti gateway Wi-Fi | log transport |
+| Sleep/resume | suspend saat TUN aktif → bangun → status jujur (reconnect atau error jelas, bukan "connected" palsu) | log |
+| Ukuran | size-report release vs budget §9 | `size-report.txt` |
+
+Tes TUN hanya di VM CachyOS atau mesin BlueHat dengan snapshot + rollback siap; tidak pernah di CI publik dengan route asli.
+
+## 13. Milestone
+
+| Milestone | Isi | Gate keluar |
+|---|---|---|
+| **M0 — CLI terbukti** | Install `usque-bin` AUR di CachyOS BlueHat; `register`; tes SOCKS; tes `nativetun` manual + route endpoint; tes `--http2` bila QUIC gagal | trace `warp=on` proxy **dan** TUN manual; bila CLI gagal di jaringan, proyek berhenti di sini dan PRD direvisi |
+| **M1 — GUI proxy** | Scaffold Rust egui (glow), state machine, spawn core, status JSON patch, Home + Proxy + Settings dasar, profile DEV, CI hijau | F2, F4, F9 (proxy), F14 terbukti; laporan ukuran dev |
+| **M2 — TUN helper** | Helper polkit + systemd, snapshot/journal, route endpoint + default, DNS per-link, cleanup paksa, deteksi Throne | Tes TUN + cleanup paksa + konflik §12 hijau di VM |
+| **M3 — Paritas UI George** | Onboarding 4 langkah, Advanced settings (MTU/DNS/transport), Diagnostics + export bundle, tray, tema, bahasa | Perbandingan visual dengan screenshot George; F1, F10, F11 terbukti |
+| **M4 — Packaging** | PKGBUILD AUR (`usque-gui`), AppImage opsional, uninstall bersih, profile RELEASE + size gate | Install/uninstall bersih di VM CachyOS segar; budget §9 tercapai |
+| **M5 — Rilis 0.1.0** | Tag `v0.1.0`, GitHub Release, changelog, README instalasi + rollback | Release artifact + SHA256 terbit |
+
+Estimasi kasar (bukan janji): M0 satu sesi tes; M1–M2 adalah pekerjaan utama; M3–M5 menyusul setelah TUN terbukti. Tidak ada tenggat; urutan gate tidak boleh dilompati.
+
+## 14. Risiko & Mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| CLI Diniboy gagal di jaringan BlueHat (QUIC/UDP diblokir, HTTP/2 pun gagal) | M0 adalah gate berhenti; fallback wgcf tetap opsi terpisah |
+| Route/DNS cleanup gagal meninggalkan jaringan rusak | Journal sebelum apply, cleanup pada semua jalur keluar, tes kill -9, snapshot diff wajib |
+| DNS leak / IPv6 leak saat TUN | DNS per-link `~.`, default route v6 ikut TUN atau blokir v6 eksplisit, tes leak di §12 |
+| AI menulis kode yang lolos compile tapi salah perilaku | Gate bukti §11, tes integrasi VM, state machine exhaustive, clippy `-D warnings` |
+| Binary membengkak melewati budget | Size gate CI, `glow` bukan `wgpu`, audit crate dengan `cargo-bloat`, UPX hanya keputusan eksplisit |
+| Build Rust lokal memanaskan PC / memenuhi SSD | Build hanya GitHub Actions; lokal tanpa `target/` besar; `CARGO_TARGET_DIR` ke HDD bila terpaksa |
+| Upstream Diniboy berubah dan patch status konflik | Patch kecil terpisah per commit, submodule dipin, bump manual per milestone |
+| Helper root disalahgunakan proses lain | Peer-credential check, enum perintah tertutup, polkit auth, tanpa shell bebas |
+| Secret bocor ke git/log/diagnostic | Redaksi di core & GUI, `.gitignore`, export bundle disaring, secret scanning di CI |
+
+## 15. Kriteria Penerimaan v1
+
+- [ ] M0 terbukti: proxy dan TUN manual `warp=on` di jaringan BlueHat
+- [ ] GUI Rust jalan di CachyOS Wayland, UI mengikuti alur George (onboarding, home, settings, advanced, diagnostics)
+- [ ] Proxy tanpa root bekerja; TUN via helper bekerja dan cleanup terbukti termasuk kill -9
+- [ ] DNS mode `foreign` + NM `systemd-resolved` didukung (tidak mengulang kegagalan George stage 2)
+- [ ] Throne TUN aktif terdeteksi dan ditolak dengan jelas
+- [ ] Semua build dari GitHub Actions; dev tanpa kompresi, release terkompresi dengan size-report
+- [ ] Budget ukuran §9 tercapai atau direvisi eksplisit
+- [ ] Git: `main` hijau, tag per milestone, rollback teruji satu kali (checkout tag lama + build)
+- [ ] Uninstall bersih: route/DNS kembali, unit/polkit terhapus, config pengguna hanya terhapus atas permintaan eksplisit
+
+## 16. Pertanyaan Terbuka
+
+1. Nama produk final? Usulan: **Usque GUI** (deskriptif, atribusi jelas) vs nama baru untuk menghindari kebingungan dengan George/Diniboy.
+2. AppImage wajib di v1, atau AUR saja cukup? (Usulan: AUR dulu, AppImage di M4 bila waktu cukup.)
+3. Kill switch masuk v1 atau v1.1? (Usulan: v1.1, setelah TUN stabil.)
+4. Bahasa UI default Indonesia saja, atau Indonesia + Inggris sejak M1? (Usulan: struktur i18n sejak M1, isi Inggris menyusul di M3.)
+
+---
+
+*Dokumen ini adalah PRD, bukan kode. Langkah berikutnya setelah persetujuan: M0 (tes CLI Diniboy) — tanpa M0 hijau, tidak ada scaffold GUI yang ditulis.*

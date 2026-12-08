@@ -1,0 +1,52 @@
+name: Build DEV (no compression)
+
+# DEV builds keep symbols, backtraces and overflow checks so AI and humans
+# can see exactly what failed. Compression (strip/LTO) lives ONLY in
+# build-release.yml and runs only on version tags after all gates pass.
+
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+jobs:
+  build-dev:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install system deps (pacman, Arch container)
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel git curl xz unzip zip \
+            rust go pkgconf gtk3 libxkbcommon wayland libx11 libxcursor \
+            libxrandr libxi mesa iproute2 nftables polkit systemd
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Rust GUI + helper (DEV profile, symbols intact)
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo build
+
+      - name: Build Go core (DEV, symbols intact)
+        working-directory: core
+        run: CGO_ENABLED=0 go build -o ../usque-core-dev .
+
+      - name: Size report (dev sizes are informational, not a gate)
+        run: |
+          mkdir -p dist
+          cp target/debug/usque-gui dist/ 2>/dev/null || true
+          cp target/debug/usque-helper dist/ 2>/dev/null || true
+          cp usque-core-dev dist/ 2>/dev/null || true
+          ls -lh dist/ | tee dist/size-report-dev.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usque-gui-dev-${{ github.sha }}
+          path: dist/
+          retention-days: 14
