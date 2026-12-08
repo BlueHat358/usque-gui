@@ -126,6 +126,16 @@ Ventoy memberi dua hal berbeda; jangan dicampur:
 
 Rekomendasi M0:
 
+- **Default: jangan pakai overlay persistence untuk tes TUN M0.**
+  Boot live bersih setiap kali, file kit/config/log tetap persisten
+  lewat jalur 1. Alasan: (1) hasil tes harus membuktikan TUN bekerja
+  di lingkungan bersih, bukan terbantu perubahan jaringan sesi
+  sebelumnya; (2) rollback tetap satu reboot, tanpa menghapus `.dat`;
+  (3) persistence Arch dilaporkan tidak selalu bekerja otomatis,
+  jadi ia menambah variabel yang tidak perlu pada tes pertama.
+- Overlay persistence baru masuk akal **setelah** M0 lolos, untuk
+  kenyamanan sesi live berulang (profil Wi-Fi, paket). Bila dipakai,
+  verifikasi final tetap satu kali boot bersih tanpa persistence.
 - Pakai jalur 1 untuk kit + log. Overlay persistence opsional saja.
 - Bila memakai persistence, buat backend **khusus M0** terpisah dari
   persistence harianmu, misalnya `usque-m0-persistence.dat` (label
