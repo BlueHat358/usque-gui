@@ -13,6 +13,30 @@ Proxy lolos tapi TUN gagal = GUI TUN tidak aman dibangun; proyek berhenti dan PR
 - `config.json` berisi `private_key`/`access_token`. Backup, izin 600, jangan
   tempel isinya ke chat/git.
 
+## Langkah -1 — Snapshot TimeShift (opsional, lapisan terakhir)
+
+TimeShift hanya menyimpan filesystem root (default mengecualikan `/home` dan
+`/run`). Ia berguna untuk kerusakan **persisten** (paket terinstall, file
+`/etc`, unit systemd), bukan untuk route/DNS runtime — yang runtime hilang
+dengan cleanup skrip atau reboot. Ambil snapshot manual sebelum install
+sebagai jaring pengaman terakhir:
+
+```bash
+sudo timeshift --create --comments "sebelum usque M0" --tags O
+sudo timeshift --list
+```
+
+Restore TimeShift butuh reboot dan mengembalikan **semua** perubahan sistem
+sejak snapshot, jadi pakai hanya bila lapisan rollback di bawah gagal.
+`config.json` di `~/usque-m0` tidak ikut snapshot (home dikecualikan) —
+backup manual di Langkah 2 tetap wajib.
+
+Lapisan rollback M0, dari yang tercepat:
+1. Cleanup otomatis skrip (`trap`) — detik.
+2. Rollback manual §Rollback — menit, tanpa reboot.
+3. Restart NetworkManager / reboot — route & DNS runtime bersih total.
+4. Restore TimeShift — hanya untuk kerusakan file/paket persisten.
+
 ## Langkah 0 — Install CLI (sekali)
 
 Fungsi: memasang binary `usque` CLI Go Diniboy dari AUR.
