@@ -48,8 +48,10 @@ tanpa menyentuh paket host.
   host. Perlakukan seperti install langsung: hanya paket dari rilis resmi
   George, verifikasi SHA256.
 - Percobaan TUN mengubah route, DNS per-link, dan tabel nftables **host**
-  (kernel dan network namespace sama). Risiko jaringan sama seperti tes
-  sistem terinstall: route/DNS bisa tertinggal bila agent mati di tengah.
+  (kernel dan network namespace sama). Perubahan route oleh aplikasi
+  diterima selama aplikasi mengembalikannya; yang wajib dibuktikan adalah
+  pengembaliannya, bukan ketiadaan perubahannya. Risiko tersisa: route/DNS
+  tertinggal bila agent mati di tengah jalan sebelum sempat cleanup.
 - Container `--init --root` dengan home bersama bisa menimbulkan konflik
   kepemilikan file; karena itu home container dipisah (`--home`).
 - Storage Podman rootful ada di `/var/lib/containers` (SSD root 128 GB).
@@ -133,8 +135,13 @@ Hanya bila tahap 3 lulus dan backup di atas sudah dibuat.
 3. Connect TUN dari GUI. Catat hasilnya:
    - Stage 1 lolos berarti perbaikan path nft terbukti di userspace Ubuntu.
    - Stage 2 `NO_DNS_BACKEND` berarti penolakan DNS host yang sama seperti 4 Desember; container tidak mengubah mode DNS host. Berhenti, jangan utak-atik `/etc/resolv.conf` host dari dalam box.
-   - TUN jalan: verifikasi trace `warp=on` tanpa proxy, DNS resolve, lalu disconnect dan verifikasi rollback bersih.
-4. Apa pun hasilnya, jalankan rollback dan verifikasi host bersih.
+   - TUN jalan: verifikasi trace `warp=on` tanpa proxy dan DNS resolve.
+4. **Verifikasi pengembalian route** (syarat lulus percobaan TUN, bukan sekadar `warp=on`):
+   - Disconnect normal dari GUI, lalu bandingkan `ip route`, `ip -6 route`, `resolvectl status`, dan `sudo nft list ruleset` terhadap snapshot sebelum connect. Selisih harus kosong.
+   - Tes crash: connect lagi, bunuh agent dari dalam box (`sudo systemctl kill -s SIGKILL <unit-agent>`), restart agent, dan periksa apakah journal-nya memulihkan route/DNS host seperti snapshot.
+   - Tes container mati: connect lagi, `distrobox stop --root usque-ubuntu` dari host, periksa route host. Route lewat interface TUN yang sudah hilang akan dibersihkan kernel, tetapi DNS per-link dan tabel nftables harus diperiksa manual; bila tertinggal, catat sebagai kegagalan pengembalian.
+   - Tes reboot host setelah disconnect normal: state harus sama seperti snapshot awal.
+5. Apa pun hasilnya, jalankan rollback dan verifikasi host bersih.
 
 Keputusan mengubah mode DNS host (stub) adalah keputusan terpisah dengan
 backup/rollback-nya sendiri, bukan bagian eksperimen ini.
