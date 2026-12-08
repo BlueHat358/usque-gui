@@ -105,6 +105,57 @@ Tidak ada rollback yang perlu dilakukan. Reboot membuang seluruh sesi.
 Sistem terinstall tidak berubah satu byte pun (kecuali file kit/config
 yang sengaja kamu salin ke partisi data).
 
+## Ventoy — persistence & penyimpanan kit
+
+Ventoy memberi dua hal berbeda; jangan dicampur:
+
+1. **Partisi data Ventoy sebagai penyimpanan file** — selalu bekerja.
+   Kit, binary, skrip, dan log tinggal sebagai file biasa di partisi
+   pertama Ventoy dan di-mount dari sesi live. OS tetap ephemeral.
+   Ini jalur utama M0.
+2. **Persistence overlay (`.dat`)** — perubahan sistem live (paket,
+   profil Wi-Fi NM, setting) bertahan antar reboot. Ventoy mendukung
+   Arch dengan label backend `vtoycow`, file `.dat` di partisi pertama,
+   diikat ke ISO lewat array `persistence` di `/ventoy/ventoy.json`.
+   **Peringatan:** ada laporan persistence Arch tidak bekerja otomatis
+   pada ISO Arch terbaru (Ventoy 1.1.07) — partisi datanya muncul tapi
+   overlay tidak terpasang. CachyOS berbasis archiso, jadi **verifikasi
+   dulu, jangan bergantung padanya**: boot dengan persistence, buat file
+   penanda, reboot, cek file itu masih ada dan `mount | grep cowspace`
+   menunjuk device persisten, bukan tmpfs.
+
+Rekomendasi M0:
+
+- Pakai jalur 1 untuk kit + log. Overlay persistence opsional saja.
+- Bila memakai persistence, buat backend **khusus M0** terpisah dari
+  persistence harianmu, misalnya `usque-m0-persistence.dat` (label
+  `vtoycow`, 4 GB cukup). Reset lingkungan tes = hapus file itu atau
+  boot tanpa persistence dari menu Ventoy. Ventoy mendukung beberapa
+  backend per ISO dengan pilihan saat boot.
+- **Keamanan config:** partisi data Ventoy umumnya exFAT — izin Unix
+  `600` tidak berlaku di sana, dan file persistence `.dat` tidak
+  terenkripsi. `config.json` berisi `private_key`/`access_token`, jadi
+  jangan simpan config di partisi exFAT Ventoy. Simpan di disk
+  terinstall (ext4/btrfs, izin 600 nyata) atau di dalam backend
+  persistence ext4, dan perlakukan USB Ventoy itu sebagai benda rahasia
+  selama config ada di dalamnya.
+
+Contoh `ventoy.json` untuk backend khusus M0:
+
+```json
+{
+  "persistence": [
+    {
+      "image": "/cachyos-YYYY.MM.DD-x86_64.iso",
+      "backend": ["/persistence/usque-m0-persistence.dat"]
+    }
+  ]
+}
+```
+
+Buat backend-nya dengan `CreatePersistentImg.sh -s 4096 -l vtoycow`
+(label `vtoycow` untuk Arch), letakkan di partisi pertama, lalu `sync`.
+
 ## Setelah liveboot lolos
 
 1. Boot sistem terinstall seperti biasa.
