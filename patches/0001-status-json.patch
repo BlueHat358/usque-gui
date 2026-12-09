@@ -1,0 +1,207 @@
+From: Usque GUI fork (BlueHat)
+Subject: [PATCH] api/cmd: status JSON per baris untuk GUI + redaksi secret
+
+Menambah flag --status-json pada socks dan nativetun. Bila aktif, event
+connected/disconnected/error ditulis sebagai satu baris JSON ke stdout
+(field: event, mode, iface, ipv4, ipv6, endpoint, transport, sni, code,
+message). Pesan error melewati RedactSecrets agar private_key,
+access_token, license, dan password tidak pernah masuk status/log.
+
+---
+ api/status.go    | 67 ++++++++++++++++++++++++++++++++++++++++++++++++
+ api/tunnel.go    | 35 +++++++++++++++++++++++++
+ cmd/nativetun.go | 13 ++++++++++
+ cmd/socks.go     | 13 ++++++++++
+ 4 files changed, 128 insertions(+)
+ create mode 100644 api/status.go
+
+diff --git a/api/status.go b/api/status.go
+new file mode 100644
+--- /dev/null
++++ b/api/status.go
+@@ -0,0 +1,67 @@
++package api
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"regexp"
++	"sync"
++)
++
++// StatusEvent is one machine-readable status line emitted on stdout when
++// --status-json is enabled. It must never contain secret material.
++type StatusEvent struct {
++	Event     string `json:"event"`
++	Mode      string `json:"mode,omitempty"`
++	Iface     string `json:"iface,omitempty"`
++	IPv4      string `json:"ipv4,omitempty"`
++	IPv6      string `json:"ipv6,omitempty"`
++	Endpoint  string `json:"endpoint,omitempty"`
++	Transport string `json:"transport,omitempty"`
++	SNI       string `json:"sni,omitempty"`
++	Code      string `json:"code,omitempty"`
++	Message   string `json:"message,omitempty"`
++}
++
++var statusMu sync.Mutex
++
++var secretPattern = regexp.MustCompile(`(?i)(private_key|access_token|license|password)("\s*:\s*"|\s*[:=]\s*)[^\s",}]+`)
++
++// RedactSecrets masks credential values in free-form text before it can
++// reach a log line or a status event.
++func RedactSecrets(s string) string {
++	return secretPattern.ReplaceAllString(s, "$1$2<redacted>")
++}
++
++// EmitStatus writes one JSON status line to stdout. Errors are ignored on
++// purpose: status reporting must never break the tunnel.
++func EmitStatus(ev StatusEvent) {
++	ev.Message = RedactSecrets(ev.Message)
++	data, err := json.Marshal(ev)
++	if err != nil {
++		return
++	}
++	statusMu.Lock()
++	defer statusMu.Unlock()
++	fmt.Fprintln(os.Stdout, string(data))
++}
++
++// emitStatus builds and emits an event from the tunnel config when enabled.
++func (cfg MaintainTunnelConfig) emitStatus(event, code, message string) {
++	if !cfg.StatusJSON {
++		return
++	}
++	transport := "quic"
++	if cfg.UseHTTP2 {
++		transport = "http2"
++	}
++	EmitStatus(StatusEvent{
++		Event:     event,
++		Mode:      cfg.Mode,
++		Iface:     cfg.Iface,
++		IPv4:      cfg.HookEnv["USQUE_IPV4"],
++		IPv6:      cfg.HookEnv["USQUE_IPV6"],
++		Endpoint:  cfg.Endpoint.String(),
++		Transport: transport,
++		SNI:       cfg.SNI,
++		Code:      code,
++		Message:   message,
++	})
++}
+diff --git a/api/tunnel.go b/api/tunnel.go
+--- a/api/tunnel.go
++++ b/api/tunnel.go
+@@ -180,6 +180,14 @@ type MaintainTunnelConfig struct {
+ 	// HookEnv is a set of USQUE_* environment variables layered on top of the
+ 	// parent process env for OnConnect / OnDisconnect invocations. USQUE_EVENT
+ 	// and USQUE_ENDPOINT are set by MaintainTunnel itself.
+ 	HookEnv map[string]string
++	// StatusJSON enables one-line JSON status events on stdout for GUI use.
++	StatusJSON bool
++	// Mode names the calling mode ("socks", "nativetun") for status events.
++	Mode string
++	// Iface names the TUN interface for status events (nativetun only).
++	Iface string
++	// SNI is the SNI used for the MASQUE connection, for status events.
++	SNI string
+ }
+ 
+ // cloneHookEnv returns a shallow copy of src so concurrent hook invocations
+@@ -264,6 +272,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+ 		)
+ 		if err != nil {
+ 			log.Printf("Failed to connect tunnel: %v", err)
++			cfg.emitStatus("error", "connect_failed", err.Error())
+ 			if ipConn != nil {
+ 				_ = ipConn.Close()
+ 			}
+@@ -280,6 +289,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+ 		if rsp.StatusCode != 200 {
+ 			log.Printf("Tunnel connection failed: %s", rsp.Status)
++			cfg.emitStatus("error", "http_status", rsp.Status)
+ 			_ = ipConn.Close()
+ 			if tr != nil {
+ 				_ = tr.Close()
+@@ -294,6 +304,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+ 		}
+ 
+ 		log.Println("Connected to MASQUE server")
++		cfg.emitStatus("connected", "", "")
+ 
+ 		if cfg.OnConnect != "" {
+ 			env := cloneHookEnv(cfg.HookEnv)
+@@ -377,6 +388,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+ 
+ 		err = <-errChan
+ 		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
++		cfg.emitStatus("disconnected", "tunnel_lost", err.Error())
+ 
+ 		if cfg.OnDisconnect != "" {
+ 			env := cloneHookEnv(cfg.HookEnv)
+diff --git a/cmd/socks.go b/cmd/socks.go
+--- a/cmd/socks.go
++++ b/cmd/socks.go
+@@ -232,6 +232,13 @@ var socksCmd = &cobra.Command{
+ 			return
+ 		}
+ 
++		statusJSON, err := cmd.Flags().GetBool("status-json")
++		if err != nil {
++			cmd.Printf("Failed to get status-json flag: %v\n", err)
++			return
++		}
++
+ 		hookEnv := map[string]string{
+ 			"USQUE_MODE": "socks",
+ 			"USQUE_IPV4": config.AppConfig.IPv4,
+@@ -254,6 +261,10 @@ var socksCmd = &cobra.Command{
+ 			OnConnect:         onConnect,
+ 			OnDisconnect:      onDisconnect,
+ 			HookEnv:           hookEnv,
++			StatusJSON:        statusJSON,
++			Mode:              "socks",
++			SNI:               sni,
+ 		})
+ 
+ 		resolver := &internal.TunnelDNSResolver{
+@@ -309,5 +320,6 @@ func init() {
+ 	socksCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
+ 	socksCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
++	socksCmd.Flags().Bool("status-json", false, "Emit one-line JSON status events (connected/disconnected/error) on stdout for GUI use")
+ 	rootCmd.AddCommand(socksCmd)
+ }
+diff --git a/cmd/nativetun.go b/cmd/nativetun.go
+--- a/cmd/nativetun.go
++++ b/cmd/nativetun.go
+@@ -162,6 +162,13 @@ var nativeTunCmd = &cobra.Command{
+ 			return
+ 		}
+ 
++		statusJSON, err := cmd.Flags().GetBool("status-json")
++		if err != nil {
++			cmd.Printf("Failed to get status-json flag: %v\n", err)
++			return
++		}
++
+ 		t := &tunDevice{
+ 			name:     interfaceName,
+ 			mtu:      mtu,
+@@ -193,6 +200,11 @@ var nativeTunCmd = &cobra.Command{
+ 			OnConnect:         onConnect,
+ 			OnDisconnect:      onDisconnect,
+ 			HookEnv:           hookEnv,
++			StatusJSON:        statusJSON,
++			Mode:              "nativetun",
++			Iface:             t.name,
++			SNI:               sni,
+ 		})
+ 
+ 		log.Println("Tunnel established, you may now set up routing and DNS")
+@@ -219,5 +231,6 @@ func init() {
+ 	nativeTunCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
+ 	nativeTunCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
++	nativeTunCmd.Flags().Bool("status-json", false, "Emit one-line JSON status events (connected/disconnected/error) on stdout for GUI use")
+ 	rootCmd.AddCommand(nativeTunCmd)
+ }

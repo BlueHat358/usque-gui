@@ -1,0 +1,3 @@
+[submodule "core/usque"]
+	path = core/usque
+	url = https://github.com/Diniboy1123/usque.git
