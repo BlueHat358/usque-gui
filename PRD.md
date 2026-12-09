@@ -5,7 +5,7 @@
 | Versi PRD | 1.0 |
 | Tanggal | 9 Desember 2026 |
 | Pemilik | BlueHat |
-| Status | M0 LULUS 9 Desember 2026; scaffold M1 berjalan |
+| Status | M0 LULUS 9 Desember 2026; M1 LULUS 9 Desember 2026 (CI hijau + integrasi proxy); M2 berikutnya |
 | Platform utama | Linux, CachyOS (Arch-based), Wayland, x86_64 |
 | Core | Fork `Diniboy1123/usque` (Go, MIT) |
 | Referensi UI | `GeorgeXie2333/usque-app` (Flutter, MIT) — tampilan & alur, bukan teknologinya |
@@ -271,7 +271,7 @@ Tes TUN hanya di VM CachyOS atau mesin BlueHat dengan snapshot + rollback siap; 
 | Milestone | Isi | Gate keluar |
 |---|---|---|
 | **M0 — CLI terbukti** ✅ LULUS 9 Des 2026 | Binary usque 4.2.1 di CachyOS BlueHat; `register`; tes SOCKS; tes `nativetun` manual + route endpoint; `--http2` + SNI bug setelah QUIC/SNI default terfilter | trace `warp=on` proxy **dan** TUN manual Tahap A/B, DNS+UDP lulus, route bersih setelah cleanup — semua terpenuhi |
-| **M1 — GUI proxy** | Scaffold Rust egui (glow), state machine, spawn core, status JSON patch, Home + Proxy + Settings dasar, profile DEV, CI hijau | F2, F4, F9 (proxy), F14 terbukti; laporan ukuran dev |
+| **M1 — GUI proxy** | Scaffold Rust egui (glow), state machine, spawn core, status JSON patch, Home + Proxy + Settings dasar, profile DEV, CI hijau | F2, F4, F9 (proxy), F14 terbukti; laporan ukuran dev | **LULUS 9 Desember 2026:** CI Arch hijau (cargo check/clippy/test, gofmt file patch, go vet/test/build), job integrasi-proxy membuktikan register + SOCKS + trace `warp=on` dengan core terpatch, artifact dev + size-report terbit. Uji visual GUI di CachyOS BlueHat menyusul dengan persetujuannya (bukan tes TUN). |
 | **M2 — TUN helper** | Helper polkit + systemd, snapshot/journal, route endpoint + default, DNS per-link, cleanup paksa, deteksi Throne | Tes TUN + cleanup paksa + konflik §12 hijau di VM |
 | **M3 — Paritas UI George** | Onboarding 4 langkah, Advanced settings (MTU/DNS/transport), Diagnostics + export bundle, tray, tema, bahasa | Perbandingan visual dengan screenshot George; F1, F10, F11 terbukti |
 | **M4 — Packaging** | PKGBUILD AUR (`usque-gui`), AppImage opsional, uninstall bersih, profile RELEASE + size gate | Install/uninstall bersih di VM CachyOS segar; budget §9 tercapai |
