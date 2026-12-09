@@ -1,0 +1,10 @@
+[package]
+name = "usque-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Helper privileged Usque GUI (scaffold M2): journal pemulihan route/DNS dengan runner yang bisa di-mock"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
