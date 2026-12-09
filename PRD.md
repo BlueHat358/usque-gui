@@ -120,6 +120,7 @@ Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi sa
   Setiap transisi hanya lewat satu fungsi `transition()`; `match` tanpa wildcard untuk state.
 - GUI tidak pernah jalan sebagai root dan tidak pernah meminta password sudo di terminal; kebutuhan root hanya lewat helper polkit.
 - Tray icon (StatusNotifier) dan notifikasi desktop; autostart opsional via `.desktop` di `~/.config/autostart`.
+- Semantik keluar (keputusan BlueHat, 9 Desember 2026): menutup jendela GUI (tombol X) hanya menutup GUI — TUN tetap jalan di daemon helper dan GUI yang dibuka lagi mengadopsi sesi itu (sinkronisasi startup). Menu tray **Keluar** bersifat absolut: putuskan TUN (stop + cleanup terverifikasi) lalu keluar dari GUI; bila cleanup gagal, GUI tetap terbuka menampilkan CleanupFailed, tidak keluar diam-diam. Menu tray **Putuskan** menghentikan TUN tanpa menutup GUI.
 - Bahasa UI: Indonesia default, Inggris tersedia.
 
 ### 6.3 Helper privileged (Rust)
