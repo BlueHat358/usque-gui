@@ -46,10 +46,24 @@ jobs:
       - name: Rust — tests
         run: cargo test
 
-      - name: Go core — vet, fmt, tests
+      - name: Go core — fmt
         working-directory: core/usque
         run: |
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test ./...
-          CGO_ENABLED=0 go build -o /tmp/usque-core-ci .
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "::error::gofmt belum rapi: $(echo "$out" | tr '\n' ' ')"; exit 1; fi
+
+      - name: Go core — vet
+        working-directory: core/usque
+        run: |
+          set -o pipefail
+          go vet ./... 2>&1 | tee /tmp/vet.log || { echo "::error::go vet gagal: $(tail -30 /tmp/vet.log | tr '\n' ' ' | cut -c1-1500)"; exit 1; }
+
+      - name: Go core — tests
+        working-directory: core/usque
+        run: |
+          set -o pipefail
+          go test ./... 2>&1 | tee /tmp/gotest.log || { echo "::error::go test gagal: $(tail -40 /tmp/gotest.log | tr '\n' ' ' | cut -c1-1800)"; exit 1; }
+
+      - name: Go core — build
+        working-directory: core/usque
+        run: CGO_ENABLED=0 go build -o /tmp/usque-core-ci .
