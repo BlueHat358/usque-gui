@@ -2,9 +2,10 @@
 name = "usque-helper"
 version = "0.1.0"
 edition = "2021"
-description = "Helper privileged Usque GUI (scaffold M2): journal pemulihan route/DNS dengan runner yang bisa di-mock"
+description = "Helper privileged Usque GUI (M2): daemon TUN dengan journal pemulihan route/DNS, otorisasi polkit + peer-cred, runner/spawner yang bisa di-mock"
 license = "MIT"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+libc = "0.2"
