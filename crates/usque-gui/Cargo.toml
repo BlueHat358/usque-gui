@@ -1,0 +1,13 @@
+[package]
+name = "usque-gui"
+version = "0.1.0"
+edition = "2021"
+description = "GUI Rust (egui/glow) untuk Usque core Diniboy — UI mengikuti alur George"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+usque-logic = { path = "../usque-logic" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["socks-proxy"] }
