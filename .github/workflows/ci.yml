@@ -103,19 +103,22 @@ jobs:
             mode="$1"; shift
             /tmp/usque-core-ci socks --status-json -b 127.0.0.1 -p 1080 "$@" > "socks-$mode.log" 2>&1 &
             pid=$!
-            ok=""
+            # Tunnel MASQUE connect lazily saat ada traffic keluar, jadi
+            # picu dengan curl trace berulang, bukan menunggu pasif.
             for i in $(seq 1 15); do
               sleep 2
-              if grep -q '"event":"connected"' "socks-$mode.log"; then ok=1; break; fi
               kill -0 "$pid" 2>/dev/null || break
+              trace="$(curl -s --max-time 10 -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace || true)"
+              if echo "$trace" | grep -Eq '^warp=(on|plus)$'; then
+                echo "$trace"
+                grep '"event":"connected"' "socks-$mode.log" || true
+                kill "$pid" 2>/dev/null
+                return 0
+              fi
             done
-            if [ -n "$ok" ]; then
-              trace="$(curl -s --max-time 15 -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace || true)"
-              echo "$trace"
-              if echo "$trace" | grep -Eq '^warp=(on|plus)$'; then kill "$pid" 2>/dev/null; return 0; fi
-            fi
             kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
             echo "--- log socks $mode ---"; tail -20 "socks-$mode.log"
+            echo "::error::socks $mode gagal: $(tail -15 "socks-$mode.log" | tr '\n' ' ' | cut -c1-1400)"
             return 1
           }
           if coba quic; then echo "INTEGRASI PROXY LULUS (QUIC)"; exit 0; fi
