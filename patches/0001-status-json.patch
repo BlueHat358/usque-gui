@@ -8,18 +8,12 @@ message). Pesan error melewati RedactSecrets agar private_key,
 access_token, license, dan password tidak pernah masuk status/log.
 
 ---
- api/status.go    | 67 ++++++++++++++++++++++++++++++++++++++++++++++++
- api/tunnel.go    | 35 +++++++++++++++++++++++++
- cmd/nativetun.go | 13 ++++++++++
- cmd/socks.go     | 13 ++++++++++
- 4 files changed, 128 insertions(+)
- create mode 100644 api/status.go
-
 diff --git a/api/status.go b/api/status.go
 new file mode 100644
+index 0000000..520a79b
 --- /dev/null
 +++ b/api/status.go
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,74 @@
 +package api
 +
 +import (
@@ -77,13 +71,17 @@ new file mode 100644
 +	if cfg.UseHTTP2 {
 +		transport = "http2"
 +	}
++	endpoint := ""
++	if cfg.Endpoint != nil {
++		endpoint = cfg.Endpoint.String()
++	}
 +	EmitStatus(StatusEvent{
 +		Event:     event,
 +		Mode:      cfg.Mode,
 +		Iface:     cfg.Iface,
 +		IPv4:      cfg.HookEnv["USQUE_IPV4"],
 +		IPv6:      cfg.HookEnv["USQUE_IPV6"],
-+		Endpoint:  cfg.Endpoint.String(),
++		Endpoint:  endpoint,
 +		Transport: transport,
 +		SNI:       cfg.SNI,
 +		Code:      code,
@@ -91,10 +89,10 @@ new file mode 100644
 +	})
 +}
 diff --git a/api/tunnel.go b/api/tunnel.go
+index 5f06187..a66e890 100644
 --- a/api/tunnel.go
 +++ b/api/tunnel.go
 @@ -180,6 +180,14 @@ type MaintainTunnelConfig struct {
- 	// HookEnv is a set of USQUE_* environment variables layered on top of the
  	// parent process env for OnConnect / OnDisconnect invocations. USQUE_EVENT
  	// and USQUE_ENDPOINT are set by MaintainTunnel itself.
  	HookEnv map[string]string
@@ -118,6 +116,7 @@ diff --git a/api/tunnel.go b/api/tunnel.go
  				_ = ipConn.Close()
  			}
 @@ -280,6 +289,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+ 		}
  		if rsp.StatusCode != 200 {
  			log.Printf("Tunnel connection failed: %s", rsp.Status)
 +			cfg.emitStatus("error", "http_status", rsp.Status)
@@ -140,42 +139,11 @@ diff --git a/api/tunnel.go b/api/tunnel.go
  
  		if cfg.OnDisconnect != "" {
  			env := cloneHookEnv(cfg.HookEnv)
-diff --git a/cmd/socks.go b/cmd/socks.go
---- a/cmd/socks.go
-+++ b/cmd/socks.go
-@@ -232,6 +232,13 @@ var socksCmd = &cobra.Command{
- 			return
- 		}
- 
-+		statusJSON, err := cmd.Flags().GetBool("status-json")
-+		if err != nil {
-+			cmd.Printf("Failed to get status-json flag: %v\n", err)
-+			return
-+		}
-+
- 		hookEnv := map[string]string{
- 			"USQUE_MODE": "socks",
- 			"USQUE_IPV4": config.AppConfig.IPv4,
-@@ -254,6 +261,10 @@ var socksCmd = &cobra.Command{
- 			OnConnect:         onConnect,
- 			OnDisconnect:      onDisconnect,
- 			HookEnv:           hookEnv,
-+			StatusJSON:        statusJSON,
-+			Mode:              "socks",
-+			SNI:               sni,
- 		})
- 
- 		resolver := &internal.TunnelDNSResolver{
-@@ -309,5 +320,6 @@ func init() {
- 	socksCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
- 	socksCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
-+	socksCmd.Flags().Bool("status-json", false, "Emit one-line JSON status events (connected/disconnected/error) on stdout for GUI use")
- 	rootCmd.AddCommand(socksCmd)
- }
 diff --git a/cmd/nativetun.go b/cmd/nativetun.go
+index 840c999..0e4593e 100644
 --- a/cmd/nativetun.go
 +++ b/cmd/nativetun.go
-@@ -162,6 +162,13 @@ var nativeTunCmd = &cobra.Command{
+@@ -179,6 +179,12 @@ var nativeTunCmd = &cobra.Command{
  			return
  		}
  
@@ -188,7 +156,7 @@ diff --git a/cmd/nativetun.go b/cmd/nativetun.go
  		t := &tunDevice{
  			name:     interfaceName,
  			mtu:      mtu,
-@@ -193,6 +200,11 @@ var nativeTunCmd = &cobra.Command{
+@@ -216,6 +222,10 @@ var nativeTunCmd = &cobra.Command{
  			OnConnect:         onConnect,
  			OnDisconnect:      onDisconnect,
  			HookEnv:           hookEnv,
@@ -199,9 +167,44 @@ diff --git a/cmd/nativetun.go b/cmd/nativetun.go
  		})
  
  		log.Println("Tunnel established, you may now set up routing and DNS")
-@@ -219,5 +231,6 @@ func init() {
+@@ -242,5 +252,6 @@ func init() {
+ 	nativeTunCmd.Flags().Bool("persist", false, "Linux only: Keep the TUN interface after exit")
  	nativeTunCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
  	nativeTunCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
 +	nativeTunCmd.Flags().Bool("status-json", false, "Emit one-line JSON status events (connected/disconnected/error) on stdout for GUI use")
  	rootCmd.AddCommand(nativeTunCmd)
+ }
+diff --git a/cmd/socks.go b/cmd/socks.go
+index 26345bd..03d0641 100644
+--- a/cmd/socks.go
++++ b/cmd/socks.go
+@@ -235,6 +235,12 @@ var socksCmd = &cobra.Command{
+ 			return
+ 		}
+ 
++		statusJSON, err := cmd.Flags().GetBool("status-json")
++		if err != nil {
++			cmd.Printf("Failed to get status-json flag: %v\n", err)
++			return
++		}
++
+ 		hookEnv := map[string]string{
+ 			"USQUE_MODE": "socks",
+ 			"USQUE_IPV4": config.AppConfig.IPv4,
+@@ -261,6 +267,9 @@ var socksCmd = &cobra.Command{
+ 			OnConnect:         onConnect,
+ 			OnDisconnect:      onDisconnect,
+ 			HookEnv:           hookEnv,
++			StatusJSON:        statusJSON,
++			Mode:              "socks",
++			SNI:               sni,
+ 		})
+ 
+ 		resolver := &internal.TunnelDNSResolver{
+@@ -318,5 +327,6 @@ func init() {
+ 	socksCmd.Flags().Bool("system-dns", false, "With -l, resolve names via the OS (e.g. /etc/resolv.conf) instead of -d")
+ 	socksCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
+ 	socksCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
++	socksCmd.Flags().Bool("status-json", false, "Emit one-line JSON status events (connected/disconnected/error) on stdout for GUI use")
+ 	rootCmd.AddCommand(socksCmd)
  }
