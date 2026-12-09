@@ -1,5 +1,6 @@
 mod app;
 mod core_proc;
+mod helper_client;
 mod paths;
 mod trace_client;
 

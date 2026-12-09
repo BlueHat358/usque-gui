@@ -15,6 +15,9 @@ pub enum Stage {
     Connect,
     Trace,
     Cleanup,
+    /// Kegagalan sisi helper TUN (M2): helper tidak ada, protokol
+    /// rusak, atau helper melaporkan error saat start/polling.
+    Helper,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,8 +37,14 @@ pub enum Event {
     RegisterOk,
     RegisterErr(String),
     Connect(Mode),
-    CoreConnected { since_unix: u64 },
+    CoreConnected {
+        since_unix: u64,
+    },
     CoreError(String),
+    /// Error dari helper TUN; detail membawa stage helper (mis.
+    /// "[conflict] …") bila ada. Kegagalan cleanup saat disconnect
+    /// tetap lewat CleanupErr, bukan event ini.
+    HelperError(String),
     TraceFailed(String),
     Disconnect,
     CoreStopped,
@@ -96,6 +105,10 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
                 stage: Stage::Connect,
                 detail: detail.clone(),
             }),
+            Event::HelperError(detail) => Ok(State::Error {
+                stage: Stage::Helper,
+                detail: detail.clone(),
+            }),
             Event::Disconnect => Ok(State::Disconnecting),
             _ => Err(invalid(state, event)),
         },
@@ -107,6 +120,10 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
             }),
             Event::CoreError(detail) => Ok(State::Error {
                 stage: Stage::Connect,
+                detail: detail.clone(),
+            }),
+            Event::HelperError(detail) => Ok(State::Error {
+                stage: Stage::Helper,
                 detail: detail.clone(),
             }),
             _ => Err(invalid(state, event)),
@@ -167,6 +184,7 @@ impl Stage {
             Stage::Connect => "connect",
             Stage::Trace => "verifikasi WARP",
             Stage::Cleanup => "cleanup",
+            Stage::Helper => "helper",
         }
     }
 }
@@ -230,6 +248,40 @@ mod tests {
         assert_eq!(s, State::Disconnecting);
         let s = transition(&s, &Event::CleanupOk).unwrap();
         assert_eq!(s, State::Disconnected);
+    }
+
+    #[test]
+    fn helper_error_is_error_stage_helper() {
+        let connecting = State::Connecting { mode: Mode::Tun };
+        let s = transition(
+            &connecting,
+            &Event::HelperError("helper belum terinstall".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            s,
+            State::Error {
+                stage: Stage::Helper,
+                ..
+            }
+        ));
+        // Dari Connected (polling menemukan core mati) juga ke stage helper.
+        let connected = State::Connected {
+            mode: Mode::Tun,
+            since_unix: 3,
+        };
+        let s = transition(&connected, &Event::HelperError("[core] core mati".into())).unwrap();
+        assert!(matches!(
+            s,
+            State::Error {
+                stage: Stage::Helper,
+                ..
+            }
+        ));
+        // HelperError tidak valid saat disconnecting: kegagalan cleanup
+        // di sana harus lewat CleanupErr -> CleanupFailed.
+        assert!(transition(&State::Disconnecting, &Event::HelperError("x".into())).is_err());
+        assert!(transition(&State::Disconnected, &Event::HelperError("x".into())).is_err());
     }
 
     #[test]

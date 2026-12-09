@@ -1,9 +1,12 @@
 use crate::core_proc::{run_once, CoreMsg, CoreProc};
+use crate::helper_client::{map_helper_state, HelperClient, HelperOutcome, StartTunParams};
 use crate::paths;
-use crate::trace_client::fetch_trace_via_socks;
+use crate::trace_client::{fetch_trace_direct, fetch_trace_via_socks};
 use eframe::egui;
-use std::sync::mpsc::Receiver;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{build_attempt_socks_args, build_register_args, build_socks_args};
 use usque_logic::{
     parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, Settings,
@@ -26,6 +29,13 @@ pub struct UsqueApp {
     mode: Mode,
     core: Option<CoreProc>,
     core_rx: Option<Receiver<CoreMsg>>,
+    // Sesi TUN lewat helper (M2): channel hasil worker thread, flag
+    // berhenti polling, dan stage/pesan helper terakhir untuk UI.
+    tun_rx: Option<Receiver<TunMsg>>,
+    tun_tx: Option<Sender<TunMsg>>,
+    tun_stop: Option<Arc<AtomicBool>>,
+    helper_stage: Option<String>,
+    helper_message: Option<String>,
     register_rx: Option<Receiver<Result<String, String>>>,
     trace_rx: Option<Receiver<Result<TraceInfo, String>>>,
     trace: Option<TraceInfo>,
@@ -41,6 +51,27 @@ pub struct UsqueApp {
 enum DiagMsg {
     Log(String),
     Done(Option<Winner>),
+}
+
+/// Pesan dari worker thread TUN (start + polling + stop) ke GUI.
+enum TunMsg {
+    /// Helper masih bekerja / status polling sehat: perbarui stage.
+    Progress { stage: String, message: String },
+    /// Helper melaporkan TUN connected.
+    Connected { stage: String, message: String },
+    /// Start gagal (termasuk helper tidak ada): → Error stage helper.
+    Failed { stage: String, detail: String },
+    /// Stop selesai dan cleanup terkonfirmasi: → Disconnected.
+    Stopped,
+    /// Cleanup route/DNS gagal atau tidak terkonfirmasi.
+    CleanupFailed { detail: String },
+    /// Polling menemukan TUN hilang saat Connected (core mati /
+    /// helper error / helper hilang): GUI tidak boleh tetap Connected.
+    PollLost {
+        stage: String,
+        detail: String,
+        helper_missing: bool,
+    },
 }
 
 fn now_unix() -> u64 {
@@ -63,6 +94,11 @@ impl Default for UsqueApp {
             mode: Mode::Proxy,
             core: None,
             core_rx: None,
+            tun_rx: None,
+            tun_tx: None,
+            tun_stop: None,
+            helper_stage: None,
+            helper_message: None,
             register_rx: None,
             trace_rx: None,
             trace: None,
@@ -134,15 +170,23 @@ impl UsqueApp {
             self.notice = Some("Belum ada akun WARP. Tekan Register dulu.".into());
             return;
         }
+        if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
+            self.notice = Some(
+                "Cleanup TUN sebelumnya gagal. Selesaikan cleanup dulu sebelum connect lagi."
+                    .into(),
+            );
+            return;
+        }
+        if matches!(
+            self.state,
+            usque_logic::State::Connecting { .. }
+                | usque_logic::State::Connected { .. }
+                | usque_logic::State::Disconnecting
+        ) {
+            return;
+        }
         match self.mode {
-            Mode::Tun => {
-                // Jujur: TUN GUI penuh adalah M2 (helper polkit).
-                self.notice = Some(
-                    "Mode VPN (TUN) menunggu helper M2. Untuk sekarang pakai mode Proxy, \
-                     atau TUN manual lewat skrip 2-tun.sh."
-                        .into(),
-                );
-            }
+            Mode::Tun => self.connect_tun(),
             Mode::Proxy => {
                 self.apply(Event::Connect(Mode::Proxy));
                 let args = build_socks_args(&self.settings);
@@ -161,7 +205,86 @@ impl UsqueApp {
         }
     }
 
+    /// Mode sesi aktif: dari state bila Connecting/Connected, selain
+    /// itu pilihan radio saat ini.
+    fn active_mode(&self) -> Mode {
+        match &self.state {
+            usque_logic::State::Connecting { mode } => *mode,
+            usque_logic::State::Connected { mode, .. } => *mode,
+            _ => self.mode,
+        }
+    }
+
+    fn tun_session_active(&self) -> bool {
+        self.tun_tx.is_some() || matches!(self.state, usque_logic::State::CleanupFailed { .. })
+    }
+
+    /// Connect mode TUN: start_tun di thread latar lewat helper,
+    /// hasil masuk lewat channel TunMsg (pola yang sama dengan proxy).
+    fn connect_tun(&mut self) {
+        let params = StartTunParams::from_settings(
+            &self.settings,
+            paths::core_binary(),
+            paths::warp_config_path(),
+        );
+        self.apply(Event::Connect(Mode::Tun));
+        let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.tun_rx = Some(rx);
+        self.tun_tx = Some(tx.clone());
+        self.tun_stop = Some(stop.clone());
+        self.helper_stage = Some("start".into());
+        self.helper_message = Some("menghubungi helper TUN…".into());
+        self.push_log(format!(
+            "TUN: start lewat helper (transport={} sni={} port={} endpoint={})",
+            params.transport,
+            if params.sni.is_empty() {
+                "default"
+            } else {
+                &params.sni
+            },
+            params.connect_port,
+            params.endpoint
+        ));
+        std::thread::spawn(move || tun_worker(params, tx, stop));
+    }
+
+    /// Minta helper menghentikan TUN di thread latar. Pemanggil sudah
+    /// menerapkan Event::Disconnect (state Disconnecting).
+    fn begin_tun_stop(&mut self) {
+        if let Some(stop) = &self.tun_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if self.tun_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
+            self.tun_rx = Some(rx);
+            self.tun_tx = Some(tx);
+            self.tun_stop = Some(Arc::new(AtomicBool::new(true)));
+        }
+        if let Some(tx) = self.tun_tx.clone() {
+            std::thread::spawn(move || tun_stop_worker(tx));
+        }
+        self.helper_stage = Some("cleanup".into());
+        self.helper_message = Some("meminta helper menghentikan TUN…".into());
+    }
+
+    fn clear_tun_session(&mut self) {
+        if let Some(stop) = &self.tun_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.tun_rx = None;
+        self.tun_tx = None;
+        self.tun_stop = None;
+    }
+
     fn disconnect(&mut self) {
+        if self.tun_session_active() {
+            self.trace = None;
+            self.apply(Event::Disconnect);
+            self.begin_tun_stop();
+            self.push_log("memutuskan TUN lewat helper…".into());
+            return;
+        }
         self.apply(Event::Disconnect);
         if let Some(mut core) = self.core.take() {
             core.stop();
@@ -263,6 +386,19 @@ impl UsqueApp {
                 self.core_rx = Some(rx);
             }
         }
+        if let Some(rx) = self.tun_rx.take() {
+            let mut keep = true;
+            while let Ok(msg) = rx.try_recv() {
+                request_repaint = true;
+                if !self.handle_tun_msg(msg) {
+                    keep = false;
+                    break;
+                }
+            }
+            if keep {
+                self.tun_rx = Some(rx);
+            }
+        }
         if let Some(rx) = self.trace_rx.take() {
             match rx.try_recv() {
                 Ok(result) => {
@@ -277,15 +413,11 @@ impl UsqueApp {
                                 ));
                                 self.trace = Some(info);
                             } else {
-                                self.apply(Event::TraceFailed(
-                                    "trace menunjukkan warp tidak aktif".into(),
-                                ));
-                                self.disconnect_core_only();
+                                self.on_trace_failed("trace menunjukkan warp tidak aktif".into());
                             }
                         }
                         Err(e) => {
-                            self.apply(Event::TraceFailed(e));
-                            self.disconnect_core_only();
+                            self.on_trace_failed(e);
                         }
                     }
                 }
@@ -352,6 +484,169 @@ impl UsqueApp {
         if request_repaint {
             ctx.request_repaint();
         }
+        // Selama sesi TUN aktif, bangun berkala agar hasil polling
+        // helper diproses tanpa menunggu interaksi pengguna.
+        if self.tun_tx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    fn set_helper_status(&mut self, stage: String, message: String, log_on_change: bool) {
+        let changed = self.helper_stage.as_deref() != Some(stage.as_str())
+            || self.helper_message.as_deref() != Some(message.as_str());
+        self.helper_stage = Some(stage);
+        self.helper_message = Some(message);
+        if changed && log_on_change {
+            let stage = self.helper_stage.clone().unwrap_or_default();
+            let message = self.helper_message.clone().unwrap_or_default();
+            if message.trim().is_empty() {
+                self.push_log(format!("helper[{stage}]"));
+            } else {
+                self.push_log(format!("helper[{stage}]: {message}"));
+            }
+        }
+    }
+
+    /// Terapkan pesan worker TUN ke state machine. Mengembalikan true
+    /// bila channel TUN masih dipakai (sesi belum terminal).
+    fn handle_tun_msg(&mut self, msg: TunMsg) -> bool {
+        match msg {
+            TunMsg::Progress { stage, message } => {
+                self.set_helper_status(stage, message, true);
+                true
+            }
+            TunMsg::Connected { stage, message } => {
+                self.set_helper_status(stage, message, true);
+                if matches!(
+                    self.state,
+                    usque_logic::State::Connecting { mode: Mode::Tun }
+                ) {
+                    self.apply(Event::CoreConnected {
+                        since_unix: now_unix(),
+                    });
+                    self.push_log(
+                        "TUN terhubung lewat helper; verifikasi WARP (trace langsung)…".into(),
+                    );
+                    // F14: route default sudah lewat TUN, trace langsung.
+                    self.trace_rx = Some(fetch_trace_direct());
+                }
+                true
+            }
+            TunMsg::Failed { stage, detail } => {
+                self.set_helper_status(stage.clone(), detail.clone(), true);
+                if matches!(self.state, usque_logic::State::Disconnecting) {
+                    // Start gagal bersamaan dengan disconnect pengguna:
+                    // stop worker yang menyimpulkan (Stopped/CleanupFailed);
+                    // channel jangan dibuang agar hasilnya tidak hilang.
+                    return true;
+                }
+                if matches!(
+                    self.state,
+                    usque_logic::State::Connecting { mode: Mode::Tun }
+                        | usque_logic::State::Connected {
+                            mode: Mode::Tun,
+                            ..
+                        }
+                ) {
+                    let shown = if stage == "helper" {
+                        detail.clone()
+                    } else {
+                        format!("[{stage}] {detail}")
+                    };
+                    self.apply(Event::HelperError(shown));
+                }
+                // Pesan helper ditampilkan apa adanya.
+                self.notice = Some(detail);
+                self.clear_tun_session();
+                false
+            }
+            TunMsg::Stopped => {
+                self.set_helper_status(
+                    "disconnected".into(),
+                    "TUN berhenti; route/DNS dipulihkan helper".into(),
+                    true,
+                );
+                if matches!(self.state, usque_logic::State::Disconnecting) {
+                    self.apply(Event::CleanupOk);
+                }
+                self.trace = None;
+                self.clear_tun_session();
+                false
+            }
+            TunMsg::CleanupFailed { detail } => {
+                self.set_helper_status("cleanup".into(), detail.clone(), true);
+                match self.state {
+                    usque_logic::State::Disconnecting => {
+                        self.apply(Event::CleanupErr(detail.clone()));
+                    }
+                    usque_logic::State::Connecting { .. }
+                    | usque_logic::State::Connected { .. } => {
+                        self.apply(Event::Disconnect);
+                        self.apply(Event::CleanupErr(detail.clone()));
+                    }
+                    _ => {}
+                }
+                self.notice = Some(format!("Cleanup TUN gagal: {detail}"));
+                self.clear_tun_session();
+                false
+            }
+            TunMsg::PollLost {
+                stage,
+                detail,
+                helper_missing,
+            } => {
+                self.set_helper_status(stage.clone(), detail.clone(), true);
+                if matches!(self.state, usque_logic::State::Disconnecting) {
+                    // Polling kalah balapan dengan disconnect pengguna:
+                    // biarkan stop worker menyimpulkan cleanup.
+                    return true;
+                }
+                if matches!(
+                    self.state,
+                    usque_logic::State::Connected {
+                        mode: Mode::Tun,
+                        ..
+                    }
+                ) {
+                    if helper_missing {
+                        // Helper hilang di tengah TUN: status route/DNS
+                        // tidak diketahui, bukan sekadar error connect.
+                        self.apply(Event::Disconnect);
+                        self.apply(Event::CleanupErr(format!(
+                            "{detail} Status route/DNS tidak diketahui."
+                        )));
+                    } else {
+                        let shown = if stage == "helper" {
+                            detail.clone()
+                        } else {
+                            format!("[{stage}] {detail}")
+                        };
+                        self.apply(Event::HelperError(shown));
+                    }
+                    self.trace = None;
+                    self.notice = Some(detail);
+                }
+                self.clear_tun_session();
+                false
+            }
+        }
+    }
+
+    /// Trace F14 gagal: proxy cukup menghentikan core; TUN wajib
+    /// cleanup route/DNS lewat helper agar tidak bocor.
+    fn on_trace_failed(&mut self, detail: String) {
+        let tun = self.active_mode() == Mode::Tun && self.tun_tx.is_some();
+        self.apply(Event::TraceFailed(detail.clone()));
+        if tun {
+            self.notice = Some(format!(
+                "Verifikasi WARP gagal ({detail}); TUN dihentikan dan dibersihkan."
+            ));
+            self.trace = None;
+            self.apply(Event::Disconnect);
+            self.begin_tun_stop();
+        } else {
+            self.disconnect_core_only();
+        }
     }
 
     fn disconnect_core_only(&mut self) {
@@ -359,6 +654,249 @@ impl UsqueApp {
             core.stop();
         }
         self.core_rx = None;
+    }
+}
+
+/// Tidur yang bisa diinterupsi flag stop. Mengembalikan true bila stop.
+fn wait_or_stop(stop: &AtomicBool, dur: Duration) -> bool {
+    let deadline = std::time::Instant::now() + dur;
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+/// Worker TUN: start_tun, tunggu connected bila helper asinkron, lalu
+/// polling status tiap ±2 detik selama Connected. Berhenti saat flag
+/// stop diset (disconnect) atau TUN hilang.
+fn tun_worker(params: StartTunParams, tx: Sender<TunMsg>, stop: Arc<AtomicBool>) {
+    let client = HelperClient::from_env();
+    let connected = match client.start_tun(&params) {
+        Ok(resp) => match map_helper_state(&resp) {
+            HelperOutcome::Connected { stage, message } => {
+                let _ = tx.send(TunMsg::Connected { stage, message });
+                true
+            }
+            HelperOutcome::InProgress { stage, message } => {
+                let _ = tx.send(TunMsg::Progress { stage, message });
+                tun_wait_connected(&client, &tx, &stop)
+            }
+            HelperOutcome::Error { stage, detail } => {
+                let _ = tx.send(TunMsg::Failed { stage, detail });
+                false
+            }
+            HelperOutcome::CleanupFailed { detail } => {
+                let _ = tx.send(TunMsg::CleanupFailed { detail });
+                false
+            }
+            HelperOutcome::Disconnected { stage, message } => {
+                let _ = tx.send(TunMsg::Failed {
+                    stage,
+                    detail: if message.trim().is_empty() {
+                        "helper berhenti sebelum TUN terhubung".into()
+                    } else {
+                        message
+                    },
+                });
+                false
+            }
+        },
+        Err(e) => {
+            let _ = tx.send(TunMsg::Failed {
+                stage: e.stage().to_string(),
+                detail: e.user_message(),
+            });
+            false
+        }
+    };
+    if !connected {
+        return;
+    }
+    if stop.load(Ordering::SeqCst) {
+        // Pengguna disconnect saat start berjalan: pastikan TUN yang
+        // baru jadi tetap dibersihkan (stop thread GUI juga berjalan).
+        let _ = client.stop_tun();
+        return;
+    }
+    tun_poll_loop(&client, &tx, &stop);
+}
+
+/// Helper menjawab starting: poll status sampai connected/error.
+fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) -> bool {
+    let mut failures = 0u32;
+    for _ in 0..40 {
+        if wait_or_stop(stop, Duration::from_secs(1)) {
+            let _ = client.stop_tun();
+            return false;
+        }
+        match client.status() {
+            Ok(resp) => match map_helper_state(&resp) {
+                HelperOutcome::Connected { stage, message } => {
+                    let _ = tx.send(TunMsg::Connected { stage, message });
+                    return true;
+                }
+                HelperOutcome::InProgress { stage, message } => {
+                    failures = 0;
+                    let _ = tx.send(TunMsg::Progress { stage, message });
+                }
+                HelperOutcome::Error { stage, detail } => {
+                    let _ = tx.send(TunMsg::Failed { stage, detail });
+                    return false;
+                }
+                HelperOutcome::CleanupFailed { detail } => {
+                    let _ = tx.send(TunMsg::CleanupFailed { detail });
+                    return false;
+                }
+                HelperOutcome::Disconnected { stage, message } => {
+                    let _ = tx.send(TunMsg::Failed {
+                        stage,
+                        detail: if message.trim().is_empty() {
+                            "helper berhenti sebelum TUN terhubung".into()
+                        } else {
+                            message
+                        },
+                    });
+                    return false;
+                }
+            },
+            Err(e) => {
+                failures += 1;
+                if failures >= 3 {
+                    let _ = tx.send(TunMsg::Failed {
+                        stage: e.stage().to_string(),
+                        detail: e.user_message(),
+                    });
+                    return false;
+                }
+            }
+        }
+    }
+    let _ = client.stop_tun();
+    let _ = tx.send(TunMsg::Failed {
+        stage: "helper".into(),
+        detail: "helper tidak mencapai status connected dalam 40 detik; TUN dibatalkan".into(),
+    });
+    false
+}
+
+/// Polling status helper selama Connected{Tun}. TUN yang hilang
+/// (error/disconnected/helper mati) dilaporkan jujur lewat PollLost.
+fn tun_poll_loop(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) {
+    let mut failures = 0u32;
+    loop {
+        if wait_or_stop(stop, Duration::from_secs(2)) {
+            return;
+        }
+        match client.status() {
+            Ok(resp) => match map_helper_state(&resp) {
+                HelperOutcome::Connected { stage, message }
+                | HelperOutcome::InProgress { stage, message } => {
+                    failures = 0;
+                    let _ = tx.send(TunMsg::Progress { stage, message });
+                }
+                HelperOutcome::Error { stage, detail } => {
+                    let _ = tx.send(TunMsg::PollLost {
+                        stage,
+                        detail,
+                        helper_missing: false,
+                    });
+                    return;
+                }
+                HelperOutcome::Disconnected { stage, message } => {
+                    let _ = tx.send(TunMsg::PollLost {
+                        stage,
+                        detail: if message.trim().is_empty() {
+                            "core TUN berhenti (helper melaporkan disconnected)".into()
+                        } else {
+                            message
+                        },
+                        helper_missing: false,
+                    });
+                    return;
+                }
+                HelperOutcome::CleanupFailed { detail } => {
+                    let _ = tx.send(TunMsg::CleanupFailed { detail });
+                    return;
+                }
+            },
+            Err(e) => {
+                failures += 1;
+                if failures >= 3 {
+                    let _ = tx.send(TunMsg::PollLost {
+                        stage: e.stage().to_string(),
+                        detail: e.user_message(),
+                        helper_missing: e.is_missing(),
+                    });
+                    return;
+                }
+                let _ = tx.send(TunMsg::Progress {
+                    stage: "helper".into(),
+                    message: format!(
+                        "cek status helper gagal ({failures}/3): {}",
+                        e.user_message()
+                    ),
+                });
+            }
+        }
+    }
+}
+
+/// Worker stop: stop_tun lalu konfirmasi cleanup. Stop yang tidak
+/// terkonfirmasi bersih dilaporkan sebagai CleanupFailed, bukan
+/// Disconnected palsu.
+fn tun_stop_worker(tx: Sender<TunMsg>) {
+    let client = HelperClient::from_env();
+    let msg = match client.stop_tun() {
+        Ok(resp) => match map_helper_state(&resp) {
+            HelperOutcome::Disconnected { .. } => TunMsg::Stopped,
+            HelperOutcome::CleanupFailed { detail } => TunMsg::CleanupFailed { detail },
+            HelperOutcome::Error { stage, detail } => TunMsg::CleanupFailed {
+                detail: format!("[{stage}] {detail}"),
+            },
+            HelperOutcome::Connected { .. } => TunMsg::CleanupFailed {
+                detail: "helper masih melaporkan TUN connected setelah stop_tun".into(),
+            },
+            HelperOutcome::InProgress { .. } => tun_wait_stopped(&client),
+        },
+        Err(e) => TunMsg::CleanupFailed {
+            detail: if e.is_missing() {
+                format!("{} Status route/DNS tidak diketahui.", e.user_message())
+            } else {
+                e.user_message()
+            },
+        },
+    };
+    let _ = tx.send(msg);
+}
+
+fn tun_wait_stopped(client: &HelperClient) -> TunMsg {
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_secs(1));
+        match client.status() {
+            Ok(resp) => match map_helper_state(&resp) {
+                HelperOutcome::Disconnected { .. } => return TunMsg::Stopped,
+                HelperOutcome::CleanupFailed { detail } => {
+                    return TunMsg::CleanupFailed { detail };
+                }
+                HelperOutcome::Error { stage, detail } => {
+                    return TunMsg::CleanupFailed {
+                        detail: format!("[{stage}] {detail}"),
+                    };
+                }
+                _ => {}
+            },
+            Err(e) => {
+                return TunMsg::CleanupFailed {
+                    detail: e.user_message(),
+                };
+            }
+        }
+    }
+    TunMsg::CleanupFailed {
+        detail: "helper tidak mengonfirmasi TUN berhenti dalam 10 detik".into(),
     }
 }
 
@@ -446,27 +984,54 @@ impl UsqueApp {
         ui.vertical_centered(|ui| {
             ui.heading(self.state.label_id());
             ui.add_space(8.0);
+            let session_active = matches!(
+                self.state,
+                usque_logic::State::Connecting { .. }
+                    | usque_logic::State::Connected { .. }
+                    | usque_logic::State::Disconnecting
+                    | usque_logic::State::CleanupFailed { .. }
+            );
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.mode, Mode::Proxy, "Proxy");
-                ui.radio_value(&mut self.mode, Mode::Tun, "VPN (TUN)");
+                ui.add_enabled_ui(!session_active, |ui| {
+                    ui.radio_value(&mut self.mode, Mode::Proxy, "Proxy");
+                    ui.radio_value(&mut self.mode, Mode::Tun, "VPN (TUN)");
+                });
             });
             ui.add_space(12.0);
-            let connected = matches!(
-                self.state,
-                usque_logic::State::Connected { .. } | usque_logic::State::Connecting { .. }
-            );
-            if connected {
-                if ui
-                    .add(egui::Button::new("Putuskan").min_size(egui::vec2(180.0, 48.0)))
-                    .clicked()
-                {
-                    self.disconnect();
+            match self.state {
+                usque_logic::State::Connected { .. } | usque_logic::State::Connecting { .. } => {
+                    if ui
+                        .add(egui::Button::new("Putuskan").min_size(egui::vec2(180.0, 48.0)))
+                        .clicked()
+                    {
+                        self.disconnect();
+                    }
                 }
-            } else if ui
-                .add(egui::Button::new("Hubungkan").min_size(egui::vec2(180.0, 48.0)))
-                .clicked()
-            {
-                self.connect();
+                usque_logic::State::Disconnecting => {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Memutuskan…").min_size(egui::vec2(180.0, 48.0)),
+                    );
+                }
+                usque_logic::State::CleanupFailed { .. } => {
+                    if ui
+                        .add(
+                            egui::Button::new("Coba cleanup lagi")
+                                .min_size(egui::vec2(180.0, 48.0)),
+                        )
+                        .clicked()
+                    {
+                        self.disconnect();
+                    }
+                }
+                _ => {
+                    if ui
+                        .add(egui::Button::new("Hubungkan").min_size(egui::vec2(180.0, 48.0)))
+                        .clicked()
+                    {
+                        self.connect();
+                    }
+                }
             }
             if !self.registered() {
                 ui.add_space(8.0);
@@ -494,8 +1059,21 @@ impl UsqueApp {
             ));
         }
         ui.label("Traffic: belum diukur di M1 (counter menyusul bersama status core).");
-        if self.mode == Mode::Tun {
-            ui.label("Mode TUN menunggu helper M2 (polkit + journal route/DNS).");
+        if self.active_mode() == Mode::Tun {
+            match (&self.helper_stage, &self.helper_message) {
+                (Some(stage), Some(message)) if !message.trim().is_empty() => {
+                    ui.label(format!("Helper TUN — stage {stage}: {message}"));
+                }
+                (Some(stage), _) => {
+                    ui.label(format!("Helper TUN — stage {stage}"));
+                }
+                _ => {
+                    ui.label(
+                        "Mode TUN berjalan lewat helper (polkit): route + DNS per-link \
+                         dengan cleanup terjamin.",
+                    );
+                }
+            }
         }
     }
 
