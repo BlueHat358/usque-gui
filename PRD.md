@@ -5,7 +5,7 @@
 | Versi PRD | 1.0 |
 | Tanggal | 9 Desember 2026 |
 | Pemilik | BlueHat |
-| Status | M0 LULUS 9 Desember 2026; M1 LULUS 9 Desember 2026 (CI hijau + integrasi proxy); M2 berikutnya |
+| Status | M0 LULUS 9 Desember 2026; M1 LULUS 9 Desember 2026 (CI hijau + integrasi proxy); M2 implementasi selesai 9 Desember 2026 — gate menunggu tes TUN nyata di mesin BlueHat (kit `docs/M2-TEST.md`) |
 | Platform utama | Linux, CachyOS (Arch-based), Wayland, x86_64 |
 | Core | Fork `Diniboy1123/usque` (Go, MIT) |
 | Referensi UI | `GeorgeXie2333/usque-app` (Flutter, MIT) — tampilan & alur, bukan teknologinya |
@@ -128,9 +128,10 @@ Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi sa
   1. **Snapshot** state awal: `ip route`, `ip -6 route`, gateway fisik, `resolvectl status`, link DNS. Tulis journal pemulihan ke `/var/lib/usque-gui/journal.json` sebelum mengubah apa pun.
   2. **Apply:** host route endpoint (`<endpoint>/32` dan v6 bila ada) lewat gateway fisik, default route lewat TUN, DNS per-link via `resolvectl dns <tun> 1.1.1.1 1.0.0.1` + `resolvectl domain <tun> ~.`. **Tidak pernah menimpa `/etc/resolv.conf`** dan tidak menolak mode `foreign` — justru mode itu yang harus didukung (pelajaran stage 2 George).
   3. **Cleanup:** hapus route/DNS yang dipasang, pulihkan snapshot, hapus journal. Cleanup wajib jalan pada disconnect normal, core crash, GUI crash, helper restart (baca journal), dan shutdown.
-  4. **Kill switch (opsional, default OFF):** bila diaktifkan, nftables table khusus `usque_gui` memblokir egress non-TUN selama TUN aktif; path nft di-resolve saat runtime (`/usr/bin/nft` di Arch merged-usr), bukan hardcode `/usr/sbin/nft`.
+  4. **Kill switch (opsional, default OFF) — resmi v1.1, bukan M2:** bila diaktifkan, nftables table khusus `usque_gui` memblokir egress non-TUN selama TUN aktif; path nft di-resolve saat runtime (`/usr/bin/nft` di Arch merged-usr), bukan hardcode `/usr/sbin/nft`. M2 membuktikan TUN/cleanup/conflict dulu; kill switch menyusul setelah TUN stabil.
+- Helper men-spawn core `nativetun` sebagai root (TUN butuh root; GUI tetap user biasa dan tidak pernah sudo). Core untuk mode proxy tetap di-spawn GUI sebagai user biasa.
 - Helper memvalidasi pemanggil (UID dari socket peer credentials), hanya menerima perintah dari enum tertutup, dan tidak menerima path/argumen bebas dari GUI.
-- Deteksi konflik: bila ada TUN lain aktif (mis. `throne-tun`), helper menolak start TUN dengan pesan jelas, bukan menimpa route.
+- Deteksi konflik (generik, tanpa asumsi produk tertentu): bila ada TUN/VPN lain yang aktif — terdeteksi dari interface `tun`/`tap` UP selain `usque0` atau default route lewat device TUN — helper menolak StartTun dengan pesan menyebut interface terdeteksi, bukan menimpa route. Repo ini publik dan tidak semua pengguna memakai produk VPN yang sama, jadi deteksi tidak boleh menghardcode nama interface produk tertentu.
 
 ### 6.4 Config & secret
 - `~/.config/usque-gui/config.json` izin `0600`, direktori `0700`.
@@ -152,8 +153,8 @@ Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi sa
 | F9 | Home: hero Connect/Disconnect, mode, status stage, traffic, proxy lokal, kill switch status | Must |
 | F10 | Settings: MTU, DNS v4/v6, transport, endpoint, port proxy, autostart, tray, bahasa, tema | Must |
 | F11 | Diagnostics: stage kegagalan terbaca, log viewer, export bundle tanpa secret | Must |
-| F12 | Deteksi TUN lain (Throne) dan penolakan TUN dengan pesan jelas | Must |
-| F13 | Kill switch nftables opsional, default OFF | Could |
+| F12 | Deteksi TUN/VPN lain yang aktif (generik, tanpa asumsi produk tertentu) dan penolakan StartTun dengan pesan menyebut interface terdeteksi | Must |
+| F13 | Kill switch nftables opsional, default OFF — resmi v1.1 (bukan M2) | Could (v1.1) |
 | F14 | Pemeriksaan `warp=on` via `https://www.cloudflare.com/cdn-cgi/trace` setelah connect | Must |
 | F15 | Notifikasi desktop saat connect/disconnect/error | Should |
 | F16 | Field SNI bug di Advanced Settings: domain SNI kustom untuk koneksi luar MASQUE (`--sni-address`), kosong = SNI default; wajib untuk jalur kuota aplikasi | Must |
@@ -259,7 +260,7 @@ Pelajaran build Arch sebelumnya yang wajib masuk workflow:
 | Integrasi proxy | jalankan core `socks`, `curl -x socks5://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace` harus `warp=on` | output trace terlampir |
 | Integrasi TUN (VM CachyOS) | snapshot route/DNS → connect → trace `warp=on` → DNS leak check → disconnect → route/DNS kembali persis snapshot | diff snapshot sebelum/sesudah kosong |
 | Cleanup paksa | `kill -9` GUI, `kill -9` core, restart helper di tengah TUN; route/DNS harus pulih via journal | log journal + diff snapshot kosong |
-| Konflik | Throne TUN aktif → start TUN harus ditolak dengan pesan jelas | screenshot/log penolakan |
+| Konflik | TUN/VPN lain aktif (generik: iface tun/tap UP selain `usque0` atau default route via TUN) → StartTun harus ditolak dengan pesan menyebut interface terdeteksi dan route tidak berubah | log penolakan + diff snapshot route kosong |
 | Jaringan | QUIC diblokir (simulasi) → tawaran fallback HTTP/2 bekerja; IPv6 on/off; ganti gateway Wi-Fi | log transport |
 | Sleep/resume | suspend saat TUN aktif → bangun → status jujur (reconnect atau error jelas, bukan "connected" palsu) | log |
 | Ukuran | size-report release vs budget §9 | `size-report.txt` |
@@ -272,7 +273,7 @@ Tes TUN hanya di VM CachyOS atau mesin BlueHat dengan snapshot + rollback siap; 
 |---|---|---|
 | **M0 — CLI terbukti** ✅ LULUS 9 Des 2026 | Binary usque 4.2.1 di CachyOS BlueHat; `register`; tes SOCKS; tes `nativetun` manual + route endpoint; `--http2` + SNI bug setelah QUIC/SNI default terfilter | trace `warp=on` proxy **dan** TUN manual Tahap A/B, DNS+UDP lulus, route bersih setelah cleanup — semua terpenuhi |
 | **M1 — GUI proxy** | Scaffold Rust egui (glow), state machine, spawn core, status JSON patch, Home + Proxy + Settings dasar, profile DEV, CI hijau | F2, F4, F9 (proxy), F14 terbukti; laporan ukuran dev | **LULUS 9 Desember 2026:** CI Arch hijau (cargo check/clippy/test, gofmt file patch, go vet/test/build), job integrasi-proxy membuktikan register + SOCKS + trace `warp=on` dengan core terpatch, artifact dev + size-report terbit. Uji visual GUI di CachyOS BlueHat menyusul dengan persetujuannya (bukan tes TUN). |
-| **M2 — TUN helper** | Helper polkit + systemd, snapshot/journal, route endpoint + default, DNS per-link, cleanup paksa, deteksi Throne | Tes TUN + cleanup paksa + konflik §12 hijau di VM |
+| **M2 — TUN helper** | Helper polkit + systemd, snapshot/journal, route endpoint + default, DNS per-link, cleanup paksa, deteksi konflik TUN generik | Tes TUN + cleanup paksa + konflik §12 hijau di VM/mesin BlueHat | **Implementasi selesai 9 Desember 2026; gate menunggu tes TUN nyata di mesin BlueHat (kit `docs/M2-TEST.md`).** Packaging systemd/polkit + skrip install/uninstall dev + kit tes tiga tahap (TUN, kill -9, konflik TUN generik) sudah disiapkan; tag `m2-tun-helper` dibuat setelah bukti tes hijau ditempel. |
 | **M3 — Paritas UI George** | Onboarding 4 langkah, Advanced settings (MTU/DNS/transport), Diagnostics + export bundle, tray, tema, bahasa | Perbandingan visual dengan screenshot George; F1, F10, F11 terbukti |
 | **M4 — Packaging** | PKGBUILD AUR (`usque-gui`), AppImage opsional, uninstall bersih, profile RELEASE + size gate | Install/uninstall bersih di VM CachyOS segar; budget §9 tercapai |
 | **M5 — Rilis 0.1.0** | Tag `v0.1.0`, GitHub Release, changelog, README instalasi + rollback | Release artifact + SHA256 terbit |
@@ -299,7 +300,7 @@ Estimasi kasar (bukan janji): M0 satu sesi tes; M1–M2 adalah pekerjaan utama; 
 - [ ] GUI Rust jalan di CachyOS Wayland, UI mengikuti alur George (onboarding, home, settings, advanced, diagnostics)
 - [ ] Proxy tanpa root bekerja; TUN via helper bekerja dan cleanup terbukti termasuk kill -9
 - [ ] DNS mode `foreign` + NM `systemd-resolved` didukung (tidak mengulang kegagalan George stage 2)
-- [ ] Throne TUN aktif terdeteksi dan ditolak dengan jelas
+- [ ] TUN/VPN lain yang aktif terdeteksi secara generik dan StartTun ditolak dengan pesan menyebut interface terdeteksi
 - [ ] Semua build dari GitHub Actions; dev tanpa kompresi, release terkompresi dengan size-report
 - [ ] Budget ukuran §9 tercapai atau direvisi eksplisit
 - [ ] Git: `main` hijau, tag per milestone, rollback teruji satu kali (checkout tag lama + build)
@@ -309,9 +310,9 @@ Estimasi kasar (bukan janji): M0 satu sesi tes; M1–M2 adalah pekerjaan utama; 
 
 1. Nama produk final? Usulan: **Usque GUI** (deskriptif, atribusi jelas) vs nama baru untuk menghindari kebingungan dengan George/Diniboy.
 2. AppImage wajib di v1, atau AUR saja cukup? (Usulan: AUR dulu, AppImage di M4 bila waktu cukup.)
-3. Kill switch masuk v1 atau v1.1? (Usulan: v1.1, setelah TUN stabil.)
+3. Kill switch masuk v1 atau v1.1? **Diputuskan 9 Desember 2026: resmi v1.1 (bukan M2)**, setelah TUN stabil.
 4. Bahasa UI default Indonesia saja, atau Indonesia + Inggris sejak M1? (Usulan: struktur i18n sejak M1, isi Inggris menyusul di M3.)
 
 ---
 
-*M0 hijau pada 9 Desember 2026; scaffold M1 dimulai setelahnya. Aturan tetap: tes TUN apa pun di PC BlueHat wajib persetujuan dulu (Throne harus mati); tes M1 berjalan di CI.*
+*M0 dan M1 hijau pada 9 Desember 2026; implementasi M2 selesai pada tanggal yang sama dan gate-nya menunggu tes TUN nyata (kit `docs/M2-TEST.md`). Aturan tetap: tes TUN apa pun di PC BlueHat wajib persetujuan dulu per tes (TUN/VPN lain harus mati, kecuali tes konflik yang justru membutuhkannya menyala).* 

@@ -14,13 +14,16 @@ arsitektur, budget ukuran, gate verifikasi, dan milestone.
   `warp=on` di jaringan target lewat HTTP/2 + SNI bug kuota aplikasi;
   DNS dan UDP terbukti di dalam tunnel; route bersih setelah cleanup.
   Tag: `m0-cli-verified`.
-- **M1 — GUI proxy: scaffold berjalan.** Workspace Rust tiga crate
-  (`usque-logic`, `usque-gui`, `usque-helper`), core Diniboy sebagai
-  submodule terpin + patch status JSON, CI memeriksa semuanya.
-  Gate M1 penuh (F2/F4/F9/F14 terbukti di CI + laporan ukuran dev)
-  belum dinyatakan lulus.
-- **M2 — TUN helper:** scaffold journal/plan perintah sudah ada di
-  `usque-helper`; pemasangan route sungguhan menyusul setelah tes VM.
+- **M1 — GUI proxy: LULUS** (9 Desember 2026). CI Arch hijau dan job
+  integrasi-proxy membuktikan register + SOCKS + trace `warp=on` dengan
+  core terpatch; artifact dev + size-report terbit (PRD §13).
+- **M2 — TUN helper: implementasi selesai, gate menunggu tes nyata**
+  (9 Desember 2026). Helper polkit/systemd men-spawn core `nativetun`
+  sebagai root, snapshot/journal, route endpoint + default, DNS per-link,
+  cleanup paksa, dan deteksi konflik TUN generik sudah diimplementasikan
+  beserta packaging dan kit tesnya. Gate M2 lulus setelah tes TUN nyata
+  di mesin pengguna hijau — panduan dan kriteria buktinya di
+  [docs/M2-TEST.md](docs/M2-TEST.md).
 
 ## Struktur
 
@@ -31,7 +34,10 @@ crates/usque-gui/      GUI egui/glow: Beranda, Proxy, Pengaturan, Diagnostik, Te
 crates/usque-helper/   scaffold helper M2 (journal route/DNS, runner mockable)
 core/usque/            submodule Diniboy1123/usque (pin commit PRD)
 patches/               patch fork core (status JSON per baris + redaksi secret)
-scripts/               apply-core-patches.sh (idempotent)
+scripts/               apply-core-patches.sh (idempotent); install/uninstall
+                       helper dev; kit tes M2 (m2-test-*.sh, lihat docs/M2-TEST.md)
+packaging/             unit systemd usque-helper + policy polkit (M2)
+docs/M2-TEST.md        panduan gate M2: tes TUN, kill -9, konflik TUN, rollback
 ```
 
 ## Build dev (lokal, bukti awal)
@@ -57,7 +63,11 @@ executable GUI, lalu PATH. Config WARP disimpan di
 - Kompresi release (strip, LTO, dll.) hanya pada tag `v*` setelah CI hijau,
   dengan size budget sebagai gate (lihat PRD §9).
 - Git: `main` selalu hijau, tag per milestone adalah rollback point.
-- Tes TUN di mesin pengguna wajib persetujuan dulu (konflik TUN lain).
+- Tes TUN di mesin pengguna wajib persetujuan dulu per tes (TUN/VPN lain
+  harus mati, kecuali tes konflik); urutan dan rollback-nya di
+  [docs/M2-TEST.md](docs/M2-TEST.md). Install dev helper:
+  `sudo bash scripts/install-helper-dev.sh ./dist`, copot dengan
+  `sudo bash scripts/uninstall-helper-dev.sh`.
 
 ## Lisensi & atribusi
 
