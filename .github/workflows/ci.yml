@@ -70,3 +70,55 @@ jobs:
       - name: Go core — build
         working-directory: core/usque
         run: CGO_ENABLED=0 go build -o /tmp/usque-core-ci .
+
+  integrasi-proxy:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install system deps (pacman, Arch container)
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel git curl go
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply core patches (status JSON + redaksi)
+        run: bash scripts/apply-core-patches.sh
+
+      - name: Build core
+        working-directory: core/usque
+        run: CGO_ENABLED=0 go build -o /tmp/usque-core-ci .
+
+      - name: Integrasi proxy — register + SOCKS + trace warp (F2/F4/F14)
+        run: |
+          set -u
+          work="$(mktemp -d)"
+          cd "$work"
+          /tmp/usque-core-ci register > register.log 2>&1 || { echo "::error::register gagal: $(tail -20 register.log | tr '\n' ' ' | cut -c1-1200)"; exit 1; }
+          test -f config.json || { echo "::error::register tidak menghasilkan config.json"; exit 1; }
+          chmod 600 config.json
+          coba() {
+            mode="$1"; shift
+            /tmp/usque-core-ci socks --status-json -b 127.0.0.1 -p 1080 "$@" > "socks-$mode.log" 2>&1 &
+            pid=$!
+            ok=""
+            for i in $(seq 1 15); do
+              sleep 2
+              if grep -q '"event":"connected"' "socks-$mode.log"; then ok=1; break; fi
+              kill -0 "$pid" 2>/dev/null || break
+            done
+            if [ -n "$ok" ]; then
+              trace="$(curl -s --max-time 15 -x socks5h://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace || true)"
+              echo "$trace"
+              if echo "$trace" | grep -Eq '^warp=(on|plus)$'; then kill "$pid" 2>/dev/null; return 0; fi
+            fi
+            kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+            echo "--- log socks $mode ---"; tail -20 "socks-$mode.log"
+            return 1
+          }
+          if coba quic; then echo "INTEGRASI PROXY LULUS (QUIC)"; exit 0; fi
+          if coba http2 --http2; then echo "INTEGRASI PROXY LULUS (HTTP2)"; exit 0; fi
+          echo "::error::integrasi proxy gagal di QUIC dan HTTP2 (lihat log di atas)"
+          exit 1
