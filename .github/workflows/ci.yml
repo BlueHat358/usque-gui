@@ -36,7 +36,9 @@ jobs:
           key: go-${{ hashFiles('core/usque/go.sum') }}
 
       - name: Rust — check (dev profile, no compression)
-        run: cargo check --all-targets
+        run: |
+          set -o pipefail
+          cargo check --all-targets 2>&1 | tee /tmp/check.log || { echo "::error::cargo check gagal: $(tail -50 /tmp/check.log | tr '\n' ' ' | cut -c1-1800)"; exit 1; }
 
       - name: Rust — clippy is a gate, not a suggestion
         run: cargo clippy --all-targets -- -D warnings
