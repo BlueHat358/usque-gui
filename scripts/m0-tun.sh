@@ -13,8 +13,9 @@ EXTRA=()
 [ "$(id -u)" = "0" ] || { echo "Jalankan dengan sudo: sudo bash scripts/m0-tun.sh"; exit 1; }
 [ -f "$CFG" ] || { echo "config tidak ditemukan: $CFG"; exit 1; }
 command -v "$USQUE_BIN" >/dev/null || { echo "usque tidak ditemukan: $USQUE_BIN"; exit 1; }
-if ip link show throne-tun >/dev/null 2>&1; then
-  echo "STOP: throne-tun masih aktif. Matikan TUN Throne dulu, lalu ulangi."
+OTHER_TUN="$(ip -d -o link show 2>/dev/null | awk -F': ' '/tun type|tap type|wireguard/ {print $2}' | grep -vx "$IFACE" | head -1)"
+if [ -n "$OTHER_TUN" ]; then
+  echo "STOP: TUN/VPN lain aktif: $OTHER_TUN. Matikan TUN lain dulu, lalu ulangi."
   exit 1
 fi
 

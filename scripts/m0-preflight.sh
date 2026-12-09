@@ -16,7 +16,7 @@ ip route
 ip -6 route 2>/dev/null | head -5
 echo "-- DNS --"
 resolvectl status 2>/dev/null | head -30
-echo "-- TUN lain (Throne harus mati saat tes) --"
+echo "-- TUN lain (harus mati saat tes) --"
 ip -o link | grep -i tun || echo "tidak ada interface tun"
 echo "-- config M0 --"
 if [ -f "$HOME/usque-m0/config.json" ]; then
