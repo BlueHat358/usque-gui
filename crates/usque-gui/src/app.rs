@@ -36,6 +36,9 @@ pub struct UsqueApp {
     tun_stop: Option<Arc<AtomicBool>>,
     helper_stage: Option<String>,
     helper_message: Option<String>,
+    // Sinkronisasi status helper sekali saat GUI dibuka (daemon
+    // persisten: TUN bisa sudah jalan sebelum GUI ini ada).
+    startup_synced: bool,
     register_rx: Option<Receiver<Result<String, String>>>,
     trace_rx: Option<Receiver<Result<TraceInfo, String>>>,
     trace: Option<TraceInfo>,
@@ -72,6 +75,13 @@ enum TunMsg {
         detail: String,
         helper_missing: bool,
     },
+    /// Sinkronisasi startup: helper sudah TUN connected sebelum GUI
+    /// dibuka (daemon persisten) — GUI mengadopsi sesi yang berjalan.
+    StartupConnected { stage: String, message: String },
+    /// Sinkronisasi startup: journal cleanup gagal tertinggal.
+    StartupCleanupFailed { detail: String },
+    /// Sinkronisasi startup: tidak ada sesi TUN berjalan.
+    StartupIdle,
 }
 
 fn now_unix() -> u64 {
@@ -99,6 +109,7 @@ impl Default for UsqueApp {
             tun_stop: None,
             helper_stage: None,
             helper_message: None,
+            startup_synced: false,
             register_rx: None,
             trace_rx: None,
             trace: None,
@@ -247,6 +258,21 @@ impl UsqueApp {
             params.endpoint
         ));
         std::thread::spawn(move || tun_worker(params, tx, stop));
+    }
+
+    /// Sinkronisasi startup: tanya helper sekali. Daemon helper
+    /// persisten (systemd), jadi TUN bisa sudah berjalan sebelum GUI
+    /// dibuka; GUI mengadopsi sesi itu, bukan men-start yang baru.
+    fn begin_startup_sync(&mut self) {
+        if self.tun_tx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.tun_rx = Some(rx);
+        self.tun_tx = Some(tx.clone());
+        self.tun_stop = Some(stop.clone());
+        std::thread::spawn(move || tun_startup_sync_worker(tx, stop));
     }
 
     /// Minta helper menghentikan TUN di thread latar. Pemanggil sudah
@@ -629,6 +655,35 @@ impl UsqueApp {
                 self.clear_tun_session();
                 false
             }
+            TunMsg::StartupConnected { stage, message } => {
+                // Daemon persisten: TUN sudah jalan sebelum GUI dibuka.
+                // Adopsi sesi itu (jangan start TUN kedua).
+                self.mode = Mode::Tun;
+                self.set_helper_status(stage, message, true);
+                self.apply(Event::Connect(Mode::Tun));
+                self.apply(Event::CoreConnected {
+                    since_unix: now_unix(),
+                });
+                self.push_log(
+                    "TUN sudah terhubung lewat helper; sesi yang berjalan diadopsi.".into(),
+                );
+                self.trace_rx = Some(fetch_trace_direct());
+                true
+            }
+            TunMsg::StartupCleanupFailed { detail } => {
+                self.mode = Mode::Tun;
+                self.set_helper_status("cleanup".into(), detail.clone(), true);
+                self.apply(Event::Connect(Mode::Tun));
+                self.apply(Event::Disconnect);
+                self.apply(Event::CleanupErr(detail.clone()));
+                self.notice = Some(format!("Cleanup TUN sebelumnya belum tuntas: {detail}"));
+                self.clear_tun_session();
+                false
+            }
+            TunMsg::StartupIdle => {
+                self.clear_tun_session();
+                false
+            }
         }
     }
 
@@ -672,6 +727,48 @@ fn wait_or_stop(stop: &AtomicBool, dur: Duration) -> bool {
 /// Worker TUN: start_tun, tunggu connected bila helper asinkron, lalu
 /// polling status tiap ±2 detik selama Connected. Berhenti saat flag
 /// stop diset (disconnect) atau TUN hilang.
+/// Worker sinkronisasi startup: satu kali status ke helper.
+/// Connected → adopsi + polling; InProgress → tunggu connected;
+/// CleanupFailed → laporkan; selain itu sesi dibersihkan diam-diam.
+fn tun_startup_sync_worker(tx: Sender<TunMsg>, stop: Arc<AtomicBool>) {
+    let client = HelperClient::from_env();
+    match client.status() {
+        Ok(resp) => match map_helper_state(&resp) {
+            HelperOutcome::Connected { stage, message } => {
+                let _ = tx.send(TunMsg::StartupConnected { stage, message });
+                tun_poll_loop(&client, &tx, &stop);
+            }
+            HelperOutcome::InProgress { .. } => {
+                // TUN sedang starting/stopping saat GUI dibuka:
+                // perlakukan sebagai sesi berjalan yang diadopsi.
+                let _ = tx.send(TunMsg::StartupConnected {
+                    stage: "startup".into(),
+                    message: "helper sedang memproses TUN; menunggu status akhir…".into(),
+                });
+                if tun_wait_connected(&client, &tx, &stop) {
+                    tun_poll_loop(&client, &tx, &stop);
+                }
+            }
+            HelperOutcome::CleanupFailed { detail } => {
+                let _ = tx.send(TunMsg::StartupCleanupFailed { detail });
+            }
+            HelperOutcome::Error { stage, detail } => {
+                let _ = tx.send(TunMsg::StartupCleanupFailed {
+                    detail: format!("[{stage}] {detail}"),
+                });
+            }
+            HelperOutcome::Disconnected { .. } => {
+                let _ = tx.send(TunMsg::StartupIdle);
+            }
+        },
+        Err(_) => {
+            // Helper tidak ada/tidak menjawab saat startup bukan
+            // error pengguna; mode TUN akan melaporkannya saat dipakai.
+            let _ = tx.send(TunMsg::StartupIdle);
+        }
+    }
+}
+
 fn tun_worker(params: StartTunParams, tx: Sender<TunMsg>, stop: Arc<AtomicBool>) {
     let client = HelperClient::from_env();
     let connected = match client.start_tun(&params) {
@@ -943,6 +1040,10 @@ fn set_config_permissions() {}
 
 impl eframe::App for UsqueApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.startup_synced {
+            self.startup_synced = true;
+            self.begin_startup_sync();
+        }
         self.poll_channels(ctx);
         egui::SidePanel::left("nav")
             .resizable(false)
@@ -1211,5 +1312,49 @@ impl UsqueApp {
         if let Ok(v) = self.mtu_text.trim().parse() {
             self.settings.mtu = v;
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_sync_tests {
+    use super::*;
+
+    #[test]
+    fn startup_connected_mengadopsi_sesi_tun() {
+        let mut app = UsqueApp::default();
+        let keep = app.handle_tun_msg(TunMsg::StartupConnected {
+            stage: "connected".into(),
+            message: "TUN aktif".into(),
+        });
+        assert!(keep);
+        assert_eq!(app.mode, Mode::Tun);
+        assert!(matches!(
+            app.state,
+            usque_logic::State::Connected {
+                mode: Mode::Tun,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn startup_cleanup_failed_masuk_state_cleanup_failed() {
+        let mut app = UsqueApp::default();
+        let keep = app.handle_tun_msg(TunMsg::StartupCleanupFailed {
+            detail: "route sisa".into(),
+        });
+        assert!(!keep);
+        assert!(matches!(
+            app.state,
+            usque_logic::State::CleanupFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn startup_idle_tetap_disconnected() {
+        let mut app = UsqueApp::default();
+        let keep = app.handle_tun_msg(TunMsg::StartupIdle);
+        assert!(!keep);
+        assert!(matches!(app.state, usque_logic::State::Disconnected));
     }
 }
