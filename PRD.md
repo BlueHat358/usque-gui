@@ -5,7 +5,7 @@
 | Versi PRD | 1.0 |
 | Tanggal | 9 Desember 2026 |
 | Pemilik | BlueHat |
-| Status | Draft untuk persetujuan — belum ada kode GUI yang ditulis |
+| Status | M0 LULUS 9 Desember 2026; scaffold M1 berjalan |
 | Platform utama | Linux, CachyOS (Arch-based), Wayland, x86_64 |
 | Core | Fork `Diniboy1123/usque` (Go, MIT) |
 | Referensi UI | `GeorgeXie2333/usque-app` (Flutter, MIT) — tampilan & alur, bukan teknologinya |
@@ -35,7 +35,7 @@ BlueHat membutuhkan WARP gratis di CachyOS. Dua kandidat bernama "Usque" sudah d
    - Menyediakan hook `--on-connect` / `--on-disconnect` dengan env `USQUE_EVENT`, `USQUE_MODE`, `USQUE_IFACE`, `USQUE_IPV4`, `USQUE_IPV6`, `USQUE_ENDPOINT`.
    - Fallback TCP/HTTP/2 tersedia (`--http2`, `endpoint_h2_v4` default `162.159.198.2`).
    - Di AUR hanya ada CLI ini: `usque` 4.2.1-1 (source, nezu) dan `usque-bin` 4.2.1-1 (prebuilt, ftk), isinya hanya `/usr/bin/usque`. Tidak ada GUI George di AUR.
-   - Belum terbukti di jaringan BlueHat (QUIC/UDP 443 ke `162.159.198.1`, fallback HTTP/2, dan TUN manual belum dites).
+   - **Terbukti di jaringan BlueHat (M0, 9 Desember 2026):** proxy MASQUE `warp=on` dan TUN manual dua tahap `warp=on` lewat **HTTP/2 + SNI bug `io.ruangguru.com`** ke endpoint `162.159.198.2:443` (egress `104.28.219.241`, colo SIN, loc ID); DNS resolve dan UDP (query DNS ke 1.1.1.1:53) lulus di dalam tunnel; cleanup mengembalikan route persis semula. QUIC/UDP luar dan SNI default MASQUE terfilter di jalur kuota aplikasi BlueHat — transport GUI terkunci ke HTTP/2 dengan SNI yang bisa diganti (F16/F17).
 
 **Keputusan produk:** ambil yang terbaik dari keduanya — core MASQUE Diniboy yang kecil dan terpisah, UI/UX George yang disukai, ditulis ulang sebagai GUI Rust native Linux. Rust dipilih karena checker-nya di awal (borrow checker, `match` exhaustive, `Result` wajib ditangani) membuat kesalahan AI ketahuan saat compile, bukan saat runtime — dengan konsekuensi ukuran binary yang diatur lewat budget di §9.
 
@@ -156,6 +156,8 @@ Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi sa
 | F13 | Kill switch nftables opsional, default OFF | Could |
 | F14 | Pemeriksaan `warp=on` via `https://www.cloudflare.com/cdn-cgi/trace` setelah connect | Must |
 | F15 | Notifikasi desktop saat connect/disconnect/error | Should |
+| F16 | Field SNI bug di Advanced Settings: domain SNI kustom untuk koneksi luar MASQUE (`--sni-address`), kosong = SNI default; wajib untuk jalur kuota aplikasi | Must |
+| F17 | Diagnosa otomatis: coba berurutan QUIC default → HTTP/2 default → HTTP/2 + SNI kandidat → QUIC + SNI kandidat (port 443/8443/4443), simpan winner (transport/port/endpoint/SNI) dan pakai untuk connect berikutnya | Must |
 
 ## 8. Kebutuhan Non-Fungsional
 
@@ -268,7 +270,7 @@ Tes TUN hanya di VM CachyOS atau mesin BlueHat dengan snapshot + rollback siap; 
 
 | Milestone | Isi | Gate keluar |
 |---|---|---|
-| **M0 — CLI terbukti** | Install `usque-bin` AUR di CachyOS BlueHat; `register`; tes SOCKS; tes `nativetun` manual + route endpoint; tes `--http2` bila QUIC gagal | trace `warp=on` proxy **dan** TUN manual; bila CLI gagal di jaringan, proyek berhenti di sini dan PRD direvisi |
+| **M0 — CLI terbukti** ✅ LULUS 9 Des 2026 | Binary usque 4.2.1 di CachyOS BlueHat; `register`; tes SOCKS; tes `nativetun` manual + route endpoint; `--http2` + SNI bug setelah QUIC/SNI default terfilter | trace `warp=on` proxy **dan** TUN manual Tahap A/B, DNS+UDP lulus, route bersih setelah cleanup — semua terpenuhi |
 | **M1 — GUI proxy** | Scaffold Rust egui (glow), state machine, spawn core, status JSON patch, Home + Proxy + Settings dasar, profile DEV, CI hijau | F2, F4, F9 (proxy), F14 terbukti; laporan ukuran dev |
 | **M2 — TUN helper** | Helper polkit + systemd, snapshot/journal, route endpoint + default, DNS per-link, cleanup paksa, deteksi Throne | Tes TUN + cleanup paksa + konflik §12 hijau di VM |
 | **M3 — Paritas UI George** | Onboarding 4 langkah, Advanced settings (MTU/DNS/transport), Diagnostics + export bundle, tray, tema, bahasa | Perbandingan visual dengan screenshot George; F1, F10, F11 terbukti |
@@ -293,7 +295,7 @@ Estimasi kasar (bukan janji): M0 satu sesi tes; M1–M2 adalah pekerjaan utama; 
 
 ## 15. Kriteria Penerimaan v1
 
-- [ ] M0 terbukti: proxy dan TUN manual `warp=on` di jaringan BlueHat
+- [x] M0 terbukti: proxy dan TUN manual `warp=on` di jaringan BlueHat (9 Desember 2026, HTTP/2 + SNI bug)
 - [ ] GUI Rust jalan di CachyOS Wayland, UI mengikuti alur George (onboarding, home, settings, advanced, diagnostics)
 - [ ] Proxy tanpa root bekerja; TUN via helper bekerja dan cleanup terbukti termasuk kill -9
 - [ ] DNS mode `foreign` + NM `systemd-resolved` didukung (tidak mengulang kegagalan George stage 2)
@@ -312,4 +314,4 @@ Estimasi kasar (bukan janji): M0 satu sesi tes; M1–M2 adalah pekerjaan utama; 
 
 ---
 
-*Dokumen ini adalah PRD, bukan kode. Langkah berikutnya setelah persetujuan: M0 (tes CLI Diniboy) — tanpa M0 hijau, tidak ada scaffold GUI yang ditulis.*
+*M0 hijau pada 9 Desember 2026; scaffold M1 dimulai setelahnya. Aturan tetap: tes TUN apa pun di PC BlueHat wajib persetujuan dulu (Throne harus mati); tes M1 berjalan di CI.*
