@@ -96,7 +96,7 @@ jobs:
           set -u
           work="$(mktemp -d)"
           cd "$work"
-          /tmp/usque-core-ci register > register.log 2>&1 || { echo "::error::register gagal: $(tail -20 register.log | tr '\n' ' ' | cut -c1-1200)"; exit 1; }
+          printf 'y\n' | /tmp/usque-core-ci register > register.log 2>&1 || { echo "::error::register gagal: $(tail -20 register.log | tr '\n' ' ' | cut -c1-1200)"; exit 1; }
           test -f config.json || { echo "::error::register tidak menghasilkan config.json"; exit 1; }
           chmod 600 config.json
           coba() {
