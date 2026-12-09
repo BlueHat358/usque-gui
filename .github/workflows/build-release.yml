@@ -24,6 +24,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Apply core patches (status JSON + redaksi)
+        run: bash scripts/apply-core-patches.sh
+
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
 
@@ -31,8 +34,8 @@ jobs:
         run: cargo build --release
 
       - name: Build Go core (RELEASE, stripped)
-        working-directory: core
-        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o ../usque-core .
+        working-directory: core/usque
+        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o ../../usque-core .
 
       - name: Size budget gate (PRD §9 — fail loudly, never silently)
         run: |

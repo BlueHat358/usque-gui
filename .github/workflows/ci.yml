@@ -21,6 +21,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Apply core patches (status JSON + redaksi)
+        run: bash scripts/apply-core-patches.sh
+
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
 
@@ -30,7 +33,7 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: go-${{ hashFiles('core/go.sum') }}
+          key: go-${{ hashFiles('core/usque/go.sum') }}
 
       - name: Rust — check (dev profile, no compression)
         run: cargo check --all-targets
@@ -42,8 +45,9 @@ jobs:
         run: cargo test
 
       - name: Go core — vet, fmt, tests
-        working-directory: core
+        working-directory: core/usque
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
           go test ./...
+          CGO_ENABLED=0 go build -o /tmp/usque-core-ci .

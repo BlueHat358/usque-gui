@@ -25,6 +25,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Apply core patches (status JSON + redaksi)
+        run: bash scripts/apply-core-patches.sh
+
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
 
@@ -34,8 +37,8 @@ jobs:
         run: cargo build
 
       - name: Build Go core (DEV, symbols intact)
-        working-directory: core
-        run: CGO_ENABLED=0 go build -o ../usque-core-dev .
+        working-directory: core/usque
+        run: CGO_ENABLED=0 go build -o ../../usque-core-dev .
 
       - name: Size report (dev sizes are informational, not a gate)
         run: |
