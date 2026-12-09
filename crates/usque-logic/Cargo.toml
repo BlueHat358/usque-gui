@@ -1,0 +1,10 @@
+[package]
+name = "usque-logic"
+version = "0.1.0"
+edition = "2021"
+description = "Logika murni Usque GUI: state machine, parsing status/trace, settings, diagnosa, argumen core"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/usque-logic",
+    "crates/usque-gui",
+    "crates/usque-helper",
+]
+
+# PRD §9.1 — DEV profile: tanpa kompresi. Simbol utuh, backtrace terbaca,
+# overflow tertangkap, agar kesalahan terlihat apa adanya.
+[profile.dev]
+debug = 2
+strip = "none"
+lto = false
+codegen-units = 16
+panic = "unwind"
+overflow-checks = true
+incremental = true
+
+# PRD §9.2 — RELEASE profile: hanya dipakai pada tag rilis setelah semua
+# gate hijau. Scaffold M1 tidak memakainya.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+overflow-checks = false
+debug = false
