@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/kit/1.0/policyconfig.dtd">
+<!--
+  Action polkit untuk helper Usque GUI (PRD §6.3, milestone M2).
+
+  Helper adalah daemon systemd root (usque-helper.service), BUKAN program
+  pkexec, jadi tidak ada anotasi org.freedesktop.policykit.exec.path.
+  Helper memeriksa action ini lewat polkit CheckAuthorization untuk
+  perintah start/stop TUN dari GUI, digabung peer-credential socket.
+
+  allow_active=auth_admin_keep: sesi lokal aktif cukup autentikasi admin
+  sekali, lalu polkit mengingatnya sebentar (connect/disconnect berulang
+  tidak memunculkan prompt terus-menerus).
+-->
+<policyconfig>
+  <vendor>Usque GUI</vendor>
+  <vendor_url>https://github.com/BlueHat358/usque-gui</vendor_url>
+
+  <action id="id.bluehat.usque-gui.helper">
+    <description>Start or stop the WARP TUN tunnel</description>
+    <description xml:lang="id">Mulai atau hentikan tunnel TUN WARP</description>
+    <message>Authentication is required to start or stop the WARP TUN tunnel</message>
+    <message xml:lang="id">Autentikasi diperlukan untuk memulai atau menghentikan tunnel TUN WARP</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -1,0 +1,72 @@
+# usque-helper — daemon privileged Usque GUI (PRD §6.3, milestone M2).
+#
+# Fungsi: menerima perintah TUN dari GUI lewat Unix socket
+# /run/usque-gui/helper.sock (otorisasi polkit id.bluehat.usque-gui.helper),
+# men-spawn core `usque nativetun` sebagai root (TUN butuh root), memasang
+# route endpoint /32 + default metric 1 + DNS per-link via resolvectl, dan
+# menjamin cleanup route/DNS lewat journal /var/lib/usque-gui/journal.json.
+# GUI tetap berjalan sebagai user biasa dan tidak pernah sudo.
+#
+# Unit ini sengaja sederhana: daemon root biasa, BUKAN socket activation
+# (socket dibuat dan diatur izinnya oleh helper sendiri).
+#
+# Hardening dipilih yang tidak mematahkan kebutuhan TUN/route:
+# - PrivateDevices TIDAK dipasang: helper/core wajib membuka /dev/net/tun.
+# - CapabilityBoundingSet TIDAK dipasang: root yang dibatasi bounding set
+#   sempit kehilangan CAP_DAC_OVERRIDE sehingga core bisa gagal membaca
+#   config pengguna (~/.config/usque-gui/config.json, dir 0700/file 0600),
+#   dan cap yang dibutuhkan netlink/ioctl TUN tidak boleh ditebak.
+#   Permukaan root dibatasi lewat polkit + peer-credential socket + enum
+#   perintah tertutup (PRD §6.3), bukan lewat bounding set.
+# - PrivateNetwork TIDAK dipasang (jelas: helper mengubah route jaringan).
+# - ProtectHome=read-only, bukan true: core yang di-spawn helper harus
+#   membaca config di home pengguna; menulis home tidak dibutuhkan.
+# - SystemCallFilter/MemoryDenyWriteExecute TIDAK dipasang: core Go +
+#   netlink memakai syscall yang beragam; filter sempit berisiko mematahkan
+#   tunnel dengan cara yang sulit didiagnosis pada build dev.
+
+[Unit]
+Description=Usque GUI privileged helper (TUN/route/DNS untuk WARP MASQUE)
+Documentation=file:///usr/share/doc/usque-gui/PRD.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/usque-gui/usque-helper
+Restart=on-failure
+RestartSec=2
+# Beri waktu helper menjalankan cleanup route/DNS saat SIGTERM sebelum SIGKILL.
+TimeoutStopSec=15
+# KillMode default (control-group) disengaja: core nativetun adalah child
+# helper, jadi stop unit juga menghentikan core; helper menangani SIGTERM
+# untuk cleanup journal sebelum mati.
+
+# /run/usque-gui (socket) — 0755 agar GUI user biasa bisa menjangkau socket;
+# izin socket itu sendiri diatur helper.
+RuntimeDirectory=usque-gui
+RuntimeDirectoryMode=0755
+# /var/lib/usque-gui (journal pemulihan) — root saja.
+StateDirectory=usque-gui
+StateDirectoryMode=0700
+
+Environment=RUST_BACKTRACE=1
+
+# Hardening yang aman untuk kebutuhan TUN/route (lihat catatan di atas).
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+# ProtectSystem=strict membuat /usr dan /boot read-only dan /etc read-only;
+# /var/lib/usque-gui dan /run/usque-gui tetap writable lewat
+# StateDirectory/RuntimeDirectory di atas. Helper tidak menulis tempat lain:
+# route via netlink (ip), DNS via resolvectl (D-Bus ke systemd-resolved),
+# /etc/resolv.conf tidak pernah disentuh (PRD §6.3).
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Copot install dev Usque GUI + helper M2 (pasangan install-helper-dev.sh).
+# Idempotent: file/unit yang sudah tidak ada dilewati. Skrip ini hanya
+# membaca `ip route` untuk verifikasi akhir, tidak mengubah route sendiri;
+# pembersihan route TUN adalah tugas cleanup helper (stop_tun / recovery
+# journal), dan rollback manual ada di docs/M2-TEST.md.
+#
+# Pemakaian: sudo bash scripts/uninstall-helper-dev.sh [--yes]
+set -euo pipefail
+
+YES=0
+for arg in "$@"; do
+  case "$arg" in
+    --yes) YES=1 ;;
+    -h|--help)
+      echo "Pemakaian: sudo bash scripts/uninstall-helper-dev.sh [--yes]"
+      exit 0
+      ;;
+    *) echo "argumen tidak dikenal: $arg (pakai --help)"; exit 1 ;;
+  esac
+done
+
+SOCKET="/run/usque-gui/helper.sock"
+JOURNAL="/var/lib/usque-gui/journal.json"
+UNIT="/usr/lib/systemd/system/usque-helper.service"
+POLICY="/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy"
+LIBDIR="/usr/lib/usque-gui"
+GUI_LINK="/usr/local/bin/usque-gui"
+
+if [ "$(id -u)" != "0" ]; then
+  echo "STOP: skrip ini menghapus file sistem dan harus jalan sebagai root."
+  echo "Jalankan: sudo bash scripts/uninstall-helper-dev.sh"
+  exit 1
+fi
+
+cat <<'PENJELASAN'
+== Uninstall dev Usque GUI + helper M2 ==
+
+FUNGSI
+  Menghentikan+menonaktifkan usque-helper, menghapus unit systemd, policy
+  polkit, /usr/lib/usque-gui, dan symlink /usr/local/bin/usque-gui, lalu
+  systemctl daemon-reload.
+
+RISIKO / YANG TIDAK DIHAPUS
+  - Config WARP ~/.config/usque-gui TIDAK dihapus (hapus manual bila mau).
+  - File backup *.bak-<timestamp> dari install TIDAK dihapus; daftarnya
+    dicetak di akhir agar bisa dibersihkan manual.
+  - /var/lib/usque-gui (journal) TIDAK dihapus otomatis: bila journal
+    masih ada, route/DNS mungkin masih perlu dibersihkan (lihat peringatan
+    di bawah dan rollback manual docs/M2-TEST.md).
+
+CARA KEMBALI (pasang lagi)
+  sudo bash scripts/install-helper-dev.sh
+PENJELASAN
+
+# --- journal: coba recovery sopan dulu, lalu peringatkan ------------------
+# Bila TUN aktif, cara teraman adalah meminta helper stop_tun (cleanup
+# journal) selagi helper masih hidup. Bila socket tidak ada / perintah
+# gagal, journal dibiarkan dan pengguna diperingatkan sebelum lanjut.
+if [ -f "$JOURNAL" ] && [ -S "$SOCKET" ]; then
+  echo "Journal ada dan socket helper hidup; mencoba stop_tun sopan dulu..."
+  python3 - "$SOCKET" <<'PY' || true
+import json, socket, sys
+sock_path = sys.argv[1]
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10)
+    s.connect(sock_path)
+    s.sendall((json.dumps({"cmd": "stop_tun"}) + "\n").encode())
+    data = s.recv(65536)
+    print("respons helper:", data.decode(errors="replace").strip())
+    s.close()
+except Exception as e:
+    print(f"stop_tun gagal ({e}); lanjut ke peringatan journal.")
+PY
+  sleep 2
+fi
+
+if [ -f "$JOURNAL" ]; then
+  echo ""
+  echo "PERINGATAN: journal pemulihan masih ada: $JOURNAL"
+  echo "Route/DNS TUN mungkin belum dibersihkan. Ringkasan journal:"
+  python3 - "$JOURNAL" <<'PY' || echo "(journal tidak terbaca sebagai JSON; lihat manual: sudo cat $JOURNAL)"
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("  endpoint :", d.get("endpoint"))
+print("  iface    :", d.get("iface"))
+print("  gateway  :", d.get("gateway"))
+print("  dev      :", d.get("dev"))
+applied = d.get("applied") or []
+print(f"  applied  : {len(applied)} perintah tercatat")
+for a in applied:
+    print("   -", a)
+PY
+  echo "Setelah uninstall, bila route usque0 tersisa, bersihkan manual:"
+  echo "  sudo resolvectl revert usque0"
+  echo "  sudo ip route del default dev usque0 metric 1"
+  echo "  (detail lengkap: docs/M2-TEST.md bagian Rollback)"
+fi
+
+if [ "$YES" != "1" ]; then
+  printf 'lanjut uninstall? [y/N] '
+  read -r jawab || jawab=""
+  case "$jawab" in
+    y|Y|ya|Ya|YA) ;;
+    *) echo "Dibatalkan. Tidak ada yang diubah."; exit 0 ;;
+  esac
+fi
+
+echo "-- hentikan helper --"
+systemctl stop usque-helper 2>/dev/null || echo "(usque-helper tidak berjalan / tidak ada unit; dilewati)"
+systemctl disable usque-helper 2>/dev/null || echo "(disable dilewati)"
+
+echo "-- hapus file --"
+rm -f "$UNIT" && echo "hapus: $UNIT"
+rm -f "$POLICY" && echo "hapus: $POLICY"
+if [ -d "$LIBDIR" ]; then
+  rm -rf "$LIBDIR"
+  echo "hapus: $LIBDIR"
+fi
+if [ -L "$GUI_LINK" ] && [ "$(readlink "$GUI_LINK")" = "/usr/lib/usque-gui/usque-gui" ]; then
+  rm -f "$GUI_LINK"
+  echo "hapus: $GUI_LINK"
+elif [ -e "$GUI_LINK" ]; then
+  echo "dibiarkan: $GUI_LINK (bukan symlink milik install ini)"
+fi
+
+systemctl daemon-reload
+
+echo "-- verifikasi (hanya membaca) --"
+if ip route 2>/dev/null | grep -q "dev usque0"; then
+  echo "PERINGATAN: ip route masih memuat usque0:"
+  ip route | grep "dev usque0" || true
+  echo "Bersihkan manual sesuai docs/M2-TEST.md bagian Rollback, atau reboot."
+else
+  echo "ip route: bersih dari usque0"
+fi
+if systemctl is-active --quiet usque-helper 2>/dev/null; then
+  echo "PERINGATAN: usque-helper masih active"
+else
+  echo "usque-helper: tidak active"
+fi
+if [ -f "$JOURNAL" ]; then
+  echo "journal masih ada di $JOURNAL (sengaja tidak dihapus; hapus manual"
+  echo "hanya setelah route/DNS dipastikan bersih)."
+fi
+
+echo "-- file backup install yang tersisa (hapus manual bila tidak perlu) --"
+ls -1 /usr/lib/systemd/system/usque-helper.service.bak-* \
+      /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy.bak-* \
+      /usr/local/bin/usque-gui.bak-* 2>/dev/null || echo "(tidak ada)"
+echo "Uninstall selesai. Config WARP di ~/.config/usque-gui tidak disentuh."
