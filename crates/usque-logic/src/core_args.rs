@@ -1,0 +1,144 @@
+//! Builder argumen core Diniboy. Default aman: bind 127.0.0.1, status JSON
+//! selalu aktif agar GUI membaca event mesin, bukan teks log.
+
+use crate::diagnosis::Attempt;
+use crate::settings::{Settings, Transport};
+
+fn transport_args(transport: Transport, sni: &str, connect_port: u16) -> Vec<String> {
+    let mut args = Vec::new();
+    if transport == Transport::Http2 {
+        args.push("--http2".to_string());
+    }
+    if !sni.is_empty() {
+        args.push("--sni-address".to_string());
+        args.push(sni.to_string());
+    }
+    if connect_port != 443 {
+        args.push("--connect-port".to_string());
+        args.push(connect_port.to_string());
+    }
+    args
+}
+
+pub fn build_socks_args(settings: &Settings) -> Vec<String> {
+    let mut args = vec![
+        "socks".to_string(),
+        "-b".to_string(),
+        settings.bind.clone(),
+        "-p".to_string(),
+        settings.proxy_port.to_string(),
+        "--status-json".to_string(),
+    ];
+    args.extend(transport_args(
+        settings.effective_transport(),
+        settings.effective_sni(),
+        settings.effective_connect_port(),
+    ));
+    if settings.mtu != 1280 {
+        args.push("--mtu".to_string());
+        args.push(settings.mtu.to_string());
+    }
+    args
+}
+
+pub fn build_nativetun_args(settings: &Settings, iface: &str) -> Vec<String> {
+    let mut args = vec![
+        "nativetun".to_string(),
+        "-n".to_string(),
+        iface.to_string(),
+        "--status-json".to_string(),
+    ];
+    args.extend(transport_args(
+        settings.effective_transport(),
+        settings.effective_sni(),
+        settings.effective_connect_port(),
+    ));
+    if settings.mtu != 1280 {
+        args.push("--mtu".to_string());
+        args.push(settings.mtu.to_string());
+    }
+    args
+}
+
+/// Argumen socks untuk satu percobaan diagnosa pada port lokal khusus.
+pub fn build_attempt_socks_args(attempt: &Attempt, local_port: u16) -> Vec<String> {
+    let mut args = vec![
+        "socks".to_string(),
+        "-b".to_string(),
+        "127.0.0.1".to_string(),
+        "-p".to_string(),
+        local_port.to_string(),
+        "--status-json".to_string(),
+    ];
+    args.extend(transport_args(
+        attempt.transport,
+        &attempt.sni,
+        attempt.connect_port,
+    ));
+    args
+}
+
+pub fn build_register_args() -> Vec<String> {
+    vec!["register".to_string()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Winner;
+
+    #[test]
+    fn socks_defaults_bind_loopback_and_status_json() {
+        let args = build_socks_args(&Settings::default());
+        assert_eq!(args[0], "socks");
+        assert!(args.windows(2).any(|w| w == ["-b", "127.0.0.1"]));
+        assert!(args.contains(&"--status-json".to_string()));
+        assert!(!args.contains(&"--http2".to_string()));
+    }
+
+    #[test]
+    fn winner_http2_sni_produces_m0_flags() {
+        let s = Settings {
+            winner: Some(Winner {
+                transport: Transport::Http2,
+                connect_port: 443,
+                endpoint: "162.159.198.2".into(),
+                sni: "io.ruangguru.com".into(),
+            }),
+            ..Settings::default()
+        };
+        let args = build_socks_args(&s);
+        assert!(args.contains(&"--http2".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--sni-address", "io.ruangguru.com"]));
+        assert!(!args.contains(&"--connect-port".to_string()));
+    }
+
+    #[test]
+    fn nonstandard_port_and_mtu_included() {
+        let s = Settings {
+            transport: Transport::Http2,
+            connect_port: 8443,
+            mtu: 1400,
+            ..Settings::default()
+        };
+        let args = build_nativetun_args(&s, "usque0");
+        assert!(args.windows(2).any(|w| w == ["-n", "usque0"]));
+        assert!(args.windows(2).any(|w| w == ["--connect-port", "8443"]));
+        assert!(args.windows(2).any(|w| w == ["--mtu", "1400"]));
+    }
+
+    #[test]
+    fn attempt_args_use_isolated_local_port() {
+        let attempt = Attempt {
+            transport: Transport::Http2,
+            connect_port: 8443,
+            endpoint: "162.159.198.2".into(),
+            sni: "io.ruangguru.com".into(),
+        };
+        let args = build_attempt_socks_args(&attempt, 11081);
+        assert!(args.windows(2).any(|w| w == ["-p", "11081"]));
+        assert!(args.contains(&"--http2".to_string()));
+    }
+}

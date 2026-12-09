@@ -20,8 +20,8 @@ journal.json
 squashfs-root/
 *.AppImage
 *.pkg.tar.*
-pkg/
-src/
+/pkg/
+/src/
 
 # Konfigurasi pengguna GUI (SNI bug, winner) — bukan untuk git
 settings.json

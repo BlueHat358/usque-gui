@@ -1,0 +1,203 @@
+//! Model Settings + Winner hasil diagnosa (F10, F16, F17).
+
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transport {
+    Auto,
+    Quic,
+    Http2,
+}
+
+impl Transport {
+    pub fn label_id(&self) -> &'static str {
+        match self {
+            Transport::Auto => "Otomatis (diagnosa)",
+            Transport::Quic => "QUIC (HTTP/3)",
+            Transport::Http2 => "HTTP/2 (TCP)",
+        }
+    }
+}
+
+/// Kombinasi transport/port/endpoint/SNI yang terbukti jalan (F17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Winner {
+    /// Konkret: Quic atau Http2 (bukan Auto).
+    pub transport: Transport,
+    pub connect_port: u16,
+    pub endpoint: String,
+    /// Kosong = SNI default MASQUE.
+    pub sni: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub transport: Transport,
+    /// F16: SNI bug kuota aplikasi; kosong = default.
+    pub sni_bug: String,
+    pub endpoint_v4: String,
+    pub connect_port: u16,
+    pub bind: String,
+    pub proxy_port: u16,
+    pub mtu: u16,
+    pub dns_v4: String,
+    pub dns_v6: String,
+    pub winner: Option<Winner>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            transport: Transport::Auto,
+            sni_bug: String::new(),
+            endpoint_v4: "162.159.198.2".to_string(),
+            connect_port: 443,
+            bind: "127.0.0.1".to_string(),
+            proxy_port: 1080,
+            mtu: 1280,
+            dns_v4: "1.1.1.1".to_string(),
+            dns_v6: "2606:4700:4700::1111".to_string(),
+            winner: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.proxy_port == 0 {
+            return Err("port proxy tidak boleh 0".into());
+        }
+        if self.connect_port == 0 {
+            return Err("port koneksi MASQUE tidak boleh 0".into());
+        }
+        if !(576..=9000).contains(&self.mtu) {
+            return Err(format!("MTU {} di luar rentang 576–9000", self.mtu));
+        }
+        self.bind
+            .parse::<IpAddr>()
+            .map_err(|_| format!("alamat bind '{}' bukan IP yang valid", self.bind))?;
+        if !self.sni_bug.is_empty() && !is_hostname_like(&self.sni_bug) {
+            return Err(format!("SNI '{}' bukan nama host yang valid", self.sni_bug));
+        }
+        if self.endpoint_v4.trim().is_empty() {
+            return Err("endpoint tidak boleh kosong".into());
+        }
+        Ok(())
+    }
+
+    /// Transport efektif: winner diagnosa menang atas pilihan Auto.
+    pub fn effective_transport(&self) -> Transport {
+        match self.transport {
+            Transport::Auto => self
+                .winner
+                .as_ref()
+                .map(|w| w.transport)
+                .unwrap_or(Transport::Quic),
+            t => t,
+        }
+    }
+
+    pub fn effective_sni(&self) -> &str {
+        if let Some(w) = &self.winner {
+            if self.transport == Transport::Auto {
+                return &w.sni;
+            }
+        }
+        &self.sni_bug
+    }
+
+    pub fn effective_connect_port(&self) -> u16 {
+        if self.transport == Transport::Auto {
+            if let Some(w) = &self.winner {
+                return w.connect_port;
+            }
+        }
+        self.connect_port
+    }
+
+    pub fn effective_endpoint(&self) -> &str {
+        if self.transport == Transport::Auto {
+            if let Some(w) = &self.winner {
+                return &w.endpoint;
+            }
+        }
+        &self.endpoint_v4
+    }
+}
+
+pub fn is_hostname_like(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 || !s.contains('.') {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_settings_are_safe() {
+        let s = Settings::default();
+        assert_eq!(s.bind, "127.0.0.1");
+        assert_eq!(s.proxy_port, 1080);
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_bad_values() {
+        let s = Settings {
+            proxy_port: 0,
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+        let s = Settings {
+            mtu: 100,
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+        let s = Settings {
+            bind: "bukan-ip".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+        let s = Settings {
+            sni_bug: "ada spasi.com".into(),
+            ..Settings::default()
+        };
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn winner_wins_under_auto() {
+        let mut s = Settings {
+            winner: Some(Winner {
+                transport: Transport::Http2,
+                connect_port: 443,
+                endpoint: "162.159.198.2".into(),
+                sni: "io.ruangguru.com".into(),
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(s.effective_transport(), Transport::Http2);
+        assert_eq!(s.effective_sni(), "io.ruangguru.com");
+        s.transport = Transport::Quic;
+        assert_eq!(s.effective_transport(), Transport::Quic);
+        assert_eq!(s.effective_sni(), "");
+    }
+
+    #[test]
+    fn hostname_checks() {
+        assert!(is_hostname_like("io.ruangguru.com"));
+        assert!(!is_hostname_like("tanpa-titik"));
+        assert!(!is_hostname_like("-.com"));
+        assert!(!is_hostname_like(""));
+    }
+}
