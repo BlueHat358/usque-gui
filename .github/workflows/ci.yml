@@ -49,7 +49,10 @@ jobs:
       - name: Go core — fmt
         working-directory: core/usque
         run: |
-          out="$(gofmt -l .)"
+          # Hanya file yang disentuh patch fork: file upstream murni
+          # (mis. internal/consts.go) tidak gofmt-clean di toolchain ini
+          # dan fork tidak memformat ulang kode upstream.
+          out="$(gofmt -l api/status.go api/tunnel.go cmd/socks.go cmd/nativetun.go)"
           if [ -n "$out" ]; then echo "::error::gofmt belum rapi: $(echo "$out" | tr '\n' ' ')"; exit 1; fi
 
       - name: Go core — vet
