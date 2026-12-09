@@ -14,7 +14,7 @@ for p in patches/*.patch; do
     echo "sudah terpasang: $p"
   else
     echo "menerapkan: $p"
-    git -C "$CORE" apply "../../$p" || { echo "apply gagal, detail:"; git -C "$CORE" apply --check -v "../../$p" || true; exit 1; }
+    git -C "$CORE" apply "../../$p" || { detail="$(git -C "$CORE" apply --check -v "../../$p" 2>&1 | head -30)"; echo "apply gagal, detail:"; echo "$detail"; echo "::error::apply $p gagal: $(echo "$detail" | tr '\n' ' ' | cut -c1-800)"; exit 1; }
   fi
 done
 echo "patch core selesai"
