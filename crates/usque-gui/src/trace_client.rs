@@ -19,6 +19,50 @@ fn fetch_trace(agent: ureq::Agent) -> Result<TraceInfo, String> {
     Ok(parse_trace(&body))
 }
 
+/// Satu percobaan trace lewat SOCKS (sinkron, timeout pendek).
+/// Request ini sendiri adalah outbound activity yang memicu core
+/// membangun tunnel (core connect secara lazy).
+pub fn trace_via_socks_once(port: u16, timeout: Duration) -> Result<TraceInfo, String> {
+    let proxy = ureq::Proxy::new(format!("socks5://127.0.0.1:{port}"))
+        .map_err(|e| format!("proxy tidak valid: {e}"))?;
+    let agent = ureq::AgentBuilder::new()
+        .proxy(proxy)
+        .timeout(timeout)
+        .build();
+    fetch_trace(agent)
+}
+
+/// Cek trace lewat SOCKS dengan retry: tunnel core baru terbentuk
+/// setelah ada traffic, jadi percobaan pertama bisa gagal/timeout
+/// selagi handshake berjalan. Berhenti pada warp aktif pertama;
+/// percobaan habis -> error terakhir.
+pub fn fetch_trace_via_socks_retry(port: u16) -> Receiver<Result<TraceInfo, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut last_err = String::from("cek trace belum dicoba");
+        for attempt in 0..8 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            match trace_via_socks_once(port, Duration::from_secs(12)) {
+                Ok(info) if info.warp.is_warp() => {
+                    let _ = tx.send(Ok(info));
+                    return;
+                }
+                Ok(info) => {
+                    last_err = format!(
+                        "trace menunjukkan warp tidak aktif (egress {})",
+                        info.ip.as_deref().unwrap_or("?")
+                    );
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        let _ = tx.send(Err(last_err));
+    });
+    rx
+}
+
 pub fn fetch_trace_via_socks(port: u16) -> Receiver<Result<TraceInfo, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {

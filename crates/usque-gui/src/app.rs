@@ -1,7 +1,9 @@
 use crate::core_proc::{run_once, CoreMsg, CoreProc};
 use crate::helper_client::{map_helper_state, HelperClient, HelperOutcome, StartTunParams};
 use crate::paths;
-use crate::trace_client::{fetch_trace_direct, fetch_trace_via_socks};
+use crate::trace_client::{
+    fetch_trace_direct, fetch_trace_via_socks, fetch_trace_via_socks_retry, trace_via_socks_once,
+};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -206,6 +208,11 @@ impl UsqueApp {
                         self.core = Some(proc);
                         self.core_rx = Some(rx);
                         self.push_log(format!("core socks jalan: {}", args.join(" ")));
+                        // Core connect secara lazy: tunnel baru dibangun
+                        // saat ada outbound activity. Cek trace lewat
+                        // SOCKS adalah pemicunya sekaligus verifikasi F14.
+                        self.push_log("memicu tunnel: cek trace lewat SOCKS…".into());
+                        self.trace_rx = Some(fetch_trace_via_socks_retry(self.settings.proxy_port));
                     }
                     Err(e) => {
                         self.apply(Event::CoreError(e.clone()));
@@ -384,8 +391,10 @@ impl UsqueApp {
                                         ev.transport.as_deref().unwrap_or("?"),
                                         ev.endpoint.as_deref().unwrap_or("?")
                                     ));
-                                    self.trace_rx =
-                                        Some(fetch_trace_via_socks(self.settings.proxy_port));
+                                    if self.trace_rx.is_none() && self.trace.is_none() {
+                                        self.trace_rx =
+                                            Some(fetch_trace_via_socks(self.settings.proxy_port));
+                                    }
                                 }
                                 StatusKind::Disconnected => {
                                     self.push_log(
@@ -442,6 +451,17 @@ impl UsqueApp {
                     match result {
                         Ok(info) => {
                             if info.warp.is_warp() {
+                                // Trace lewat SOCKS yang memicu tunnel:
+                                // warp aktif berarti connect proxy tuntas
+                                // walau event connected core belum tiba.
+                                if matches!(
+                                    self.state,
+                                    usque_logic::State::Connecting { mode: Mode::Proxy }
+                                ) {
+                                    self.apply(Event::CoreConnected {
+                                        since_unix: now_unix(),
+                                    });
+                                }
                                 self.push_log(format!(
                                     "verifikasi WARP: warp aktif, egress {} ({})",
                                     info.ip.as_deref().unwrap_or("?"),
@@ -1010,16 +1030,17 @@ fn tun_wait_stopped(client: &HelperClient) -> TunMsg {
 fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> Result<bool, String> {
     let args = build_attempt_socks_args(attempt, local_port);
     let (mut proc, rx) = CoreProc::spawn(&paths::core_binary(), &paths::warp_config_path(), &args)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    // Core connect secara lazy: tanpa outbound activity tunnel tidak
+    // pernah terbentuk dan event connected tidak pernah datang. Cek
+    // trace lewat SOCKS percobaan ini adalah pemicunya; lulus hanya
+    // bila trace membuktikan warp aktif.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut passed = false;
+    let mut next_trace = std::time::Instant::now();
     while std::time::Instant::now() < deadline {
-        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
             Ok(CoreMsg::Line(line)) => {
                 if let Some(ev) = parse_status_line(&line) {
-                    if ev.kind() == StatusKind::Connected {
-                        passed = true;
-                        break;
-                    }
                     if ev.kind() == StatusKind::Error {
                         break;
                     }
@@ -1027,6 +1048,15 @@ fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> Result<boo
             }
             Ok(CoreMsg::Exited) => break,
             Err(_) => {}
+        }
+        if std::time::Instant::now() >= next_trace {
+            next_trace = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            if let Ok(info) = trace_via_socks_once(local_port, std::time::Duration::from_secs(6)) {
+                if info.warp.is_warp() {
+                    passed = true;
+                    break;
+                }
+            }
         }
     }
     proc.stop();
