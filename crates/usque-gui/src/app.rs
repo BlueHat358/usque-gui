@@ -5,12 +5,17 @@ use crate::system_proxy::{ApplyOutcome, SystemProxyManager, SystemRunner};
 use crate::trace_client::{
     fetch_trace_direct, fetch_trace_via_proxy, fetch_trace_via_proxy_retry, trace_via_socks_once,
 };
+use crate::tray::{spawn_tray, TrayCmd, TrayHandle};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
+use usque_logic::tray::{
+    icon_kind, on_tray_disconnect, on_tray_quit, on_window_close, quit_may_proceed,
+    DisconnectAction, QuitAction, WindowCloseAction,
+};
 use usque_logic::{
     parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
     ProxyType, Settings, StatusKind, TraceInfo, Transport, Winner,
@@ -58,6 +63,13 @@ pub struct UsqueApp {
     diag_rx: Option<Receiver<DiagMsg>>,
     log: Vec<String>,
     notice: Option<String>,
+    // Tray StatusNotifier (F19): None bila host tidak tersedia.
+    tray: Option<TrayHandle>,
+    // Menu tray Keluar menunggu cleanup bersih sebelum proses keluar.
+    quit_pending: bool,
+    // true hanya saat keluar proses memang dikehendaki (Keluar tray
+    // sesudah cleanup, atau X tanpa tray).
+    allow_close: bool,
     // field teks untuk settings numerik
     proxy_port_text: String,
     connect_port_text: String,
@@ -107,7 +119,7 @@ fn now_unix() -> u64 {
 impl Default for UsqueApp {
     fn default() -> Self {
         let settings = load_settings();
-        UsqueApp {
+        let mut app = UsqueApp {
             state: usque_logic::State::Disconnected,
             proxy_port_text: settings.proxy_port.to_string(),
             connect_port_text: settings.connect_port.to_string(),
@@ -133,7 +145,25 @@ impl Default for UsqueApp {
             diag_rx: None,
             log: Vec::new(),
             notice: None,
+            tray: None,
+            quit_pending: false,
+            allow_close: false,
+        };
+        match spawn_tray() {
+            Ok(t) => {
+                app.tray = Some(t);
+                app.push_log(
+                    "tray aktif: X menyembunyikan jendela ke tray; Keluar di tray memutus + membersihkan"
+                        .into(),
+                );
+            }
+            Err(e) => {
+                app.push_log(format!(
+                    "tray tidak tersedia ({e}); X menutup proses, daemon helper tetap persisten"
+                ));
+            }
         }
+        app
     }
 }
 
@@ -395,6 +425,90 @@ impl UsqueApp {
         self.tun_rx = None;
         self.tun_tx = None;
         self.tun_stop = None;
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray.as_ref().map(|t| t.available()).unwrap_or(false)
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Proses perintah tray + semantik X/Keluar (F19) tiap frame.
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        let cmds: Vec<TrayCmd> = match &self.tray {
+            Some(tray) => {
+                let mut v = Vec::new();
+                while let Some(cmd) = tray.poll_cmd() {
+                    v.push(cmd);
+                }
+                v
+            }
+            None => Vec::new(),
+        };
+        {
+            for cmd in cmds {
+                match cmd {
+                    TrayCmd::Show => self.show_window(ctx),
+                    TrayCmd::Disconnect => {
+                        if on_tray_disconnect(&self.state) == DisconnectAction::StartDisconnect {
+                            self.push_log("tray: Putuskan".into());
+                            self.disconnect();
+                        }
+                    }
+                    TrayCmd::Quit => {
+                        self.push_log("tray: Keluar".into());
+                        match on_tray_quit(&self.state) {
+                            QuitAction::QuitNow => {
+                                self.allow_close = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            QuitAction::DisconnectThenQuit => {
+                                self.quit_pending = true;
+                                if self.state != usque_logic::State::Disconnecting {
+                                    self.disconnect();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Keluar absolut: proses hanya keluar sesudah cleanup bersih.
+        if self.quit_pending {
+            if quit_may_proceed(&self.state) {
+                self.quit_pending = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
+                self.quit_pending = false;
+                self.show_window(ctx);
+                self.notice = Some(
+                    "Keluar dibatalkan: cleanup gagal. Selesaikan cleanup dulu (Putuskan) sebelum keluar."
+                        .into(),
+                );
+                self.push_log("tray Keluar dibatalkan: CleanupFailed".into());
+            }
+        }
+        // Tombol X: sembunyi ke tray bila tersedia; selain itu tutup
+        // proses seperti biasa (daemon helper tetap persisten).
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            match on_window_close(self.tray_available()) {
+                WindowCloseAction::HideToTray => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                }
+                WindowCloseAction::ExitProcess => {}
+            }
+        }
+        if let Some(tray) = &mut self.tray {
+            tray.update(
+                icon_kind(&self.state),
+                format!("Usque — {}", self.state.label_id()),
+            );
+        }
     }
 
     fn disconnect(&mut self) {
@@ -1212,6 +1326,10 @@ impl eframe::App for UsqueApp {
             }
         }
         self.poll_channels(ctx);
+        self.handle_tray(ctx);
+        // Frame berkala agar perintah tray + status tetap diproses
+        // saat jendela tersembunyi di tray.
+        ctx.request_repaint_after(Duration::from_millis(500));
         egui::SidePanel::left("nav")
             .resizable(false)
             .show(ctx, |ui| {

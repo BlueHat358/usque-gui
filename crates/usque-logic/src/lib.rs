@@ -9,6 +9,7 @@ pub mod state;
 pub mod status;
 pub mod system_proxy;
 pub mod trace;
+pub mod tray;
 
 pub use diagnosis::{pick_winner, plan_attempts, Attempt};
 pub use redact::redact_secrets;

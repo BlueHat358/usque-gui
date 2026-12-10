@@ -11,3 +11,4 @@ usque-logic = { path = "../usque-logic" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["socks-proxy"] }
+ksni = { version = "0.3", features = ["blocking"] }

@@ -25,8 +25,11 @@ impl Transport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyType {
-    #[default]
     Socks5,
+    /// Default sejak M2.2 (permintaan BlueHat): lebih banyak aplikasi
+    /// mendukung HTTP daripada SOCKS. Settings lama dengan nilai
+    /// eksplisit tetap dipertahankan; field absen terbaca HTTP.
+    #[default]
     Http,
 }
 
@@ -67,7 +70,7 @@ pub struct Settings {
     pub connect_port: u16,
     pub bind: String,
     pub proxy_port: u16,
-    /// F4/F5: SOCKS5 (default, mendukung UDP) atau HTTP (TCP saja).
+    /// F4/F5: HTTP (default, TCP saja) atau SOCKS5 (mendukung UDP).
     #[serde(default)]
     pub proxy_type: ProxyType,
     pub mtu: u16,
@@ -88,7 +91,7 @@ impl Default for Settings {
             connect_port: 443,
             bind: "127.0.0.1".to_string(),
             proxy_port: 1080,
-            proxy_type: ProxyType::Socks5,
+            proxy_type: ProxyType::Http,
             mtu: 1280,
             dns_v4: "1.1.1.1".to_string(),
             dns_v6: "2606:4700:4700::1111".to_string(),
@@ -245,8 +248,30 @@ mod tests {
         }"#;
         let s: Settings = serde_json::from_str(old).unwrap();
         assert!(!s.system_proxy);
-        assert_eq!(s.proxy_type, ProxyType::Socks5);
+        // Field proxy_type absen (settings lama) → default baru HTTP.
+        assert_eq!(s.proxy_type, ProxyType::Http);
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn explicit_socks5_choice_is_preserved() {
+        // Pengguna yang sudah memilih SOCKS5 secara eksplisit tidak
+        // dipindah ke HTTP oleh perubahan default M2.2.
+        let old = r#"{
+            "transport": "Auto",
+            "sni_bug": "",
+            "endpoint_v4": "162.159.198.2",
+            "connect_port": 443,
+            "bind": "127.0.0.1",
+            "proxy_port": 1080,
+            "proxy_type": "socks5",
+            "mtu": 1280,
+            "dns_v4": "1.1.1.1",
+            "dns_v6": "2606:4700:4700::1111",
+            "winner": null
+        }"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.proxy_type, ProxyType::Socks5);
     }
 
     #[test]

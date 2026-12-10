@@ -18,6 +18,9 @@ pub const SOCKET_ENV: &str = "USQUE_HELPER_SOCKET";
 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(10);
+/// stop_tun di helper menunggu thread start selesai (join) sebelum
+/// cleanup, jadi balasannya bisa lama; beri batas longgar.
+const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Pesan untuk helper yang tidak terinstall/tidak berjalan. Bukan error
 /// mentah OS: pengguna diarahkan ke skrip install dev atau mode Proxy.
@@ -373,12 +376,65 @@ impl HelperClient {
     }
 
     pub fn stop_tun(&self) -> Result<HelperResponse, HelperError> {
-        self.request(&build_stop_request(), SHORT_TIMEOUT)
+        self.request(&build_stop_request(), STOP_TIMEOUT)
     }
 
     pub fn status(&self) -> Result<HelperResponse, HelperError> {
         self.request(&build_status_request(), SHORT_TIMEOUT)
     }
+}
+
+/// CLI `--status`: cetak status TUN helper. Kode keluar 0 bila helper
+/// menjawab, 1 bila tidak terjangkau.
+pub fn cli_status(client: &HelperClient) -> (String, i32) {
+    match client.status() {
+        Ok(r) => (
+            format!("TUN: {} (stage {}) — {}", r.state, r.stage, r.message),
+            0,
+        ),
+        Err(e) => (format!("status gagal: {}", e.user_message()), 1),
+    }
+}
+
+/// CLI `--stop`: stop_tun lewat helper lalu konfirmasi disconnected
+/// via polling status. Kode keluar: 0 cleanup bersih, 2 cleanup_failed,
+/// 1 helper tidak terjangkau / gagal lain. Hanya untuk TUN helper:
+/// mode Proxy berhenti saat proses GUI ditutup (tidak ada daemon proxy).
+pub fn cli_stop(client: &HelperClient) -> (String, i32) {
+    let first = match client.stop_tun() {
+        Ok(r) => r,
+        Err(e) => return (format!("stop gagal: {}", e.user_message()), 1),
+    };
+    if first.helper_state() == HelperState::Disconnected {
+        return ("TUN dimatikan, route/DNS dipulihkan".into(), 0);
+    }
+    if first.helper_state() == HelperState::CleanupFailed {
+        return (format!("cleanup gagal: {}", first.message), 2);
+    }
+    // Helper masih stopping/starting: polling sampai tuntas (30 detik).
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(500));
+        match client.status() {
+            Ok(r) => match r.helper_state() {
+                HelperState::Disconnected => {
+                    return ("TUN dimatikan, route/DNS dipulihkan".into(), 0)
+                }
+                HelperState::CleanupFailed => return (format!("cleanup gagal: {}", r.message), 2),
+                HelperState::Error => {
+                    return (
+                        format!("stop berakhir error [{}]: {}", r.stage, r.message),
+                        1,
+                    )
+                }
+                _ => continue,
+            },
+            Err(e) => return (format!("stop gagal: {}", e.user_message()), 1),
+        }
+    }
+    (
+        "stop tidak tuntas dalam 30 detik; periksa status helper".into(),
+        1,
+    )
 }
 
 #[cfg(test)]
@@ -388,6 +444,84 @@ mod tests {
 
     fn resp(json: &str) -> HelperResponse {
         parse_helper_response(json).expect("response harus terparse")
+    }
+
+    /// Helper palsu di socket temp: menjawab satu baris JSON per koneksi
+    /// dari daftar skrip, urut. Untuk tes CLI --stop/--status.
+    fn fake_helper(responses: Vec<&'static str>) -> (HelperClient, std::thread::JoinHandle<()>) {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!(
+            "usque-cli-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("helper.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let handle = std::thread::spawn(move || {
+            for resp in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(b"\n");
+                let _ = stream.flush();
+            }
+        });
+        (HelperClient::new(path), handle)
+    }
+
+    #[test]
+    fn cli_status_reports_connected() {
+        let (client, h) = fake_helper(vec![
+            r#"{"ok":true,"state":"connected","stage":"apply","message":"TUN aktif"}"#,
+        ]);
+        let (text, code) = cli_status(&client);
+        assert_eq!(code, 0);
+        assert!(text.contains("connected"), "{text}");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn cli_status_unreachable_helper_exit_1() {
+        let client = HelperClient::new(PathBuf::from("/tidak/ada/helper.sock"));
+        let (_text, code) = cli_status(&client);
+        assert_eq!(code, 1);
+    }
+
+    #[test]
+    fn cli_stop_clean_exit_0() {
+        let (client, h) = fake_helper(vec![
+            r#"{"ok":true,"state":"disconnected","stage":"cleanup","message":"TUN dimatikan"}"#,
+        ]);
+        let (text, code) = cli_stop(&client);
+        assert_eq!(code, 0, "{text}");
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn cli_stop_waits_for_disconnected() {
+        let (client, h) = fake_helper(vec![
+            r#"{"ok":true,"state":"stopping","stage":"cleanup","message":"membersihkan"}"#,
+            r#"{"ok":true,"state":"disconnected","stage":"disconnected","message":"bersih"}"#,
+        ]);
+        let (_text, code) = cli_stop(&client);
+        assert_eq!(code, 0);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn cli_stop_cleanup_failed_exit_2() {
+        let (client, h) = fake_helper(vec![
+            r#"{"ok":false,"state":"cleanup_failed","stage":"cleanup","message":"route sisa"}"#,
+        ]);
+        let (text, code) = cli_stop(&client);
+        assert_eq!(code, 2, "{text}");
+        h.join().unwrap();
     }
 
     #[test]
