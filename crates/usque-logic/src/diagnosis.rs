@@ -23,7 +23,7 @@ impl Attempt {
             Transport::Auto => "Auto",
         };
         let sni = if self.sni.is_empty() {
-            "SNI default"
+            "default"
         } else {
             &self.sni
         };

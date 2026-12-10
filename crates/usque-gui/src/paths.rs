@@ -18,8 +18,10 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
-/// Binary core: env USQUE_CORE, lalu `usque` di samping executable GUI,
-/// terakhir `usque` dari PATH.
+/// Binary core: env USQUE_CORE, lalu sibling di samping executable GUI
+/// (`usque`, `usque-core`, `usque-core-dev` untuk artifact dev), lalu
+/// lokasi install baku `/usr/lib/usque-gui/usque`, terakhir `usque`
+/// dari PATH.
 pub fn core_binary() -> PathBuf {
     if let Ok(p) = std::env::var("USQUE_CORE") {
         if !p.is_empty() {
@@ -28,15 +30,17 @@ pub fn core_binary() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("usque");
-            if sibling.exists() {
-                return sibling;
-            }
-            let sibling_core = dir.join("usque-core");
-            if sibling_core.exists() {
-                return sibling_core;
+            for name in ["usque", "usque-core", "usque-core-dev"] {
+                let candidate = dir.join(name);
+                if candidate.exists() {
+                    return candidate;
+                }
             }
         }
+    }
+    let installed = PathBuf::from("/usr/lib/usque-gui/usque");
+    if installed.exists() {
+        return installed;
     }
     PathBuf::from("usque")
 }

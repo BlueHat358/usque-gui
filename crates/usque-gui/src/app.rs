@@ -344,10 +344,20 @@ impl UsqueApp {
             for (i, attempt) in plan.iter().enumerate() {
                 let local_port = 11081 + i as u16;
                 let _ = tx.send(DiagMsg::Log(format!("mencoba {}", attempt.label_id())));
-                if attempt_passes(attempt, local_port) {
-                    let _ = tx.send(DiagMsg::Log(format!("LULUS: {}", attempt.label_id())));
-                    winner = Some(attempt.to_winner());
-                    break;
+                match attempt_passes(attempt, local_port) {
+                    Ok(true) => {
+                        let _ = tx.send(DiagMsg::Log(format!("LULUS: {}", attempt.label_id())));
+                        winner = Some(attempt.to_winner());
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        // Core tidak bisa dijalankan sama sekali: percobaan
+                        // berikutnya pasti gagal juga, berhenti dengan
+                        // alasan yang jelas alih-alih "tidak ada yang lulus".
+                        let _ = tx.send(DiagMsg::Log(format!("diagnosa berhenti: {e}")));
+                        break;
+                    }
                 }
             }
             let _ = tx.send(DiagMsg::Done(winner));
@@ -997,13 +1007,9 @@ fn tun_wait_stopped(client: &HelperClient) -> TunMsg {
     }
 }
 
-fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> bool {
+fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> Result<bool, String> {
     let args = build_attempt_socks_args(attempt, local_port);
-    let Ok((mut proc, rx)) =
-        CoreProc::spawn(&paths::core_binary(), &paths::warp_config_path(), &args)
-    else {
-        return false;
-    };
+    let (mut proc, rx) = CoreProc::spawn(&paths::core_binary(), &paths::warp_config_path(), &args)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
     let mut passed = false;
     while std::time::Instant::now() < deadline {
@@ -1024,7 +1030,7 @@ fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> bool {
         }
     }
     proc.stop();
-    passed
+    Ok(passed)
 }
 
 #[cfg(unix)]
