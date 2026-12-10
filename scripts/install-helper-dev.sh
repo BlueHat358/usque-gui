@@ -76,7 +76,8 @@ FUNGSI
     symlink       -> /usr/local/bin/usque-gui -> /usr/lib/usque-gui/usque-gui
     unit systemd  -> /usr/lib/systemd/system/usque-helper.service
     policy polkit -> /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy
-  Lalu: systemctl daemon-reload + enable --now usque-helper.
+  Lalu: systemctl daemon-reload + enable + restart usque-helper
+  (restart memastikan binary baru yang jalan, bukan daemon lama).
   Helper hanya mengubah route/DNS saat kamu connect TUN dari GUI/tes;
   install ini sendiri tidak mengubah route/DNS apa pun.
 
@@ -144,7 +145,11 @@ install_file "$UNIT_SRC" /usr/lib/systemd/system/usque-helper.service 0644
 install_file "$POLICY_SRC" /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy 0644
 
 systemctl daemon-reload
-systemctl enable --now usque-helper
+systemctl enable usque-helper
+# restart (bukan --now): daemon lama yang masih jalan harus diganti
+# binary baru; enable --now tidak me-restart service yang sudah active.
+# Aman: skrip ini menolak jalan bila journal TUN masih ada.
+systemctl restart usque-helper
 
 echo "-- verifikasi --"
 ok=1
