@@ -1139,6 +1139,7 @@ impl UsqueApp {
                 if ui.button("Register akun WARP").clicked() {
                     self.start_register();
                 }
+                ui.label("Menekan Register berarti menyetujui ToS Cloudflare WARP.");
             }
         });
         ui.separator();

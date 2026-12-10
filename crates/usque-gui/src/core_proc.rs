@@ -72,6 +72,9 @@ impl CoreProc {
 }
 
 /// Jalankan core sekali jalan (register) dan tunggu hasilnya di thread.
+/// Register core meminta persetujuan ToS lewat prompt stdin; pengguna
+/// menekan tombol Register di GUI adalah persetujuan itu, jadi "y"
+/// dikirim eksplisit (stdin null membuat register gagal di prompt).
 pub fn run_once(
     binary: PathBuf,
     config_path: PathBuf,
@@ -83,8 +86,20 @@ pub fn run_once(
             .arg("-c")
             .arg(&config_path)
             .args(&args)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("gagal menjalankan core: {e}"))
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = stdin.write_all(b"y\n");
+                }
+                child
+                    .wait_with_output()
+                    .map_err(|e| format!("gagal menunggu core: {e}"))
+            })
             .and_then(|out| {
                 let text = format!(
                     "{}{}",
