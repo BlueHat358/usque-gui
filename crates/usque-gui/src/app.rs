@@ -2004,10 +2004,13 @@ mod tray_window_tests {
         assert!(app.log.iter().any(|l| l.contains("backend XWayland")));
         app.hide_window(&ctx);
         assert!(app.window_hidden);
-        assert!(app
-            .log
-            .iter()
-            .any(|l| l.contains("disembunyikan ke tray (unmap X11)")));
+        // Di mesin tes tanpa X11, unmap langsung gagal dan fallback
+        // Visible(false) yang tercatat; di mesin X11 tercatat unmap
+        // langsung. Keduanya bukti jalur X11 dipilih.
+        assert!(app.log.iter().any(|l| {
+            l.contains("disembunyikan ke tray (unmap X11 langsung")
+                || l.contains("disembunyikan ke tray (Visible(false) fallback")
+        }));
         app.show_window(&ctx);
         assert!(!app.window_hidden);
     }

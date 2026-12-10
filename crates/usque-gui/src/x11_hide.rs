@@ -47,6 +47,7 @@ fn window_title(conn: &impl Connection, win: Window, name_atom: u32, utf8_atom: 
     String::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_windows(
     conn: &impl Connection,
     root: Window,
