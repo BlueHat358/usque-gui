@@ -12,6 +12,8 @@ jobs:
   build-release:
     runs-on: ubuntu-24.04
     container: archlinux:latest
+    permissions:
+      contents: write
     steps:
       - name: Install system deps (pacman, Arch container)
         run: |
@@ -61,12 +63,45 @@ jobs:
       - name: Checksums
         run: cd dist && sha256sum usque-gui usque-helper usque-core size-report.txt > SHA256SUMS
 
-      # AppImage (optional, M4): GitHub containers have no /dev/fuse, so
-      # appimagetool must be EXTRACTED and run via squashfs-root/AppRun.
-      # The desktop icon must exist at AppDir root AND in
-      # usr/share/icons/hicolor/256x256/apps/ or appimagetool fails.
+      - name: Package release zip (siap unduh + install sekali)
+        run: |
+          PKG="usque-gui-${GITHUB_REF_NAME}-linux-amd64"
+          mkdir -p "pkg/$PKG/scripts" "pkg/$PKG/packaging/systemd" "pkg/$PKG/packaging/polkit" "pkg/$PKG/dist"
+          cp dist/usque-gui dist/usque-helper dist/usque-core dist/size-report.txt dist/SHA256SUMS "pkg/$PKG/dist/"
+          cp scripts/install-helper-dev.sh scripts/uninstall-helper-dev.sh "pkg/$PKG/scripts/"
+          cp packaging/systemd/usque-helper.service "pkg/$PKG/packaging/systemd/"
+          cp packaging/polkit/id.bluehat.usque-gui.helper.policy packaging/polkit/49-usque-gui.rules.in "pkg/$PKG/packaging/polkit/"
+          cat > "pkg/$PKG/BACA-DULU.txt" <<EOF
+          Usque GUI ${GITHUB_REF_NAME} — cara pakai
+
+          MODE PROXY (tanpa install, langsung jalan):
+            ./dist/usque-gui
+          GUI menemukan core di folder yang sama. Register WARP bila
+          diminta, lalu Hubungkan.
+
+          MODE TUN/VPN (install sekali, password sudo sekali ini saja):
+            sudo bash scripts/install-helper-dev.sh ./dist
+            usque-gui
+          Sesudah install, connect/stop TUN tanpa prompt password.
+          Uninstall bersih: sudo bash scripts/uninstall-helper-dev.sh
+
+          Verifikasi integritas: cd dist && sha256sum -c SHA256SUMS
+          EOF
+          (cd pkg && zip -r "../$PKG.zip" "$PKG")
+          sha256sum "$PKG.zip" | tee "$PKG.zip.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
           name: usque-gui-${{ github.ref_name }}
-          path: dist/
+          path: |
+            dist/
+            usque-gui-${{ github.ref_name }}-linux-amd64.zip
+            usque-gui-${{ github.ref_name }}-linux-amd64.zip.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            usque-gui-${{ github.ref_name }}-linux-amd64.zip
+            usque-gui-${{ github.ref_name }}-linux-amd64.zip.sha256
+          generate_release_notes: true
