@@ -153,7 +153,7 @@ print(json.dumps({
   # start_tun asinkron: STARTED tetap 1 sesudah terkirim (trap cleanup
   # mengirim stop_tun bila start gagal); hasil akhir via polling status.
   STARTED=1
-  helper_cmd "$json" 30 || return 1
+  helper_cmd "$json" 180 || return 1
   local i out line last_stage=""
   for i in $(seq 1 180); do
     out="$(helper_cmd '{"cmd":"status"}' 10 2>/dev/null)" || true

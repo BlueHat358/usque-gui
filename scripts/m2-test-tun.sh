@@ -244,7 +244,7 @@ echo "(prompt polkit auth_admin_keep mungkin muncul; setujui untuk melanjutkan)"
 # dibaca lewat polling status. STARTED tetap 1 sesudah terkirim agar
 # trap cleanup mengirim stop_tun bila start gagal di tengah jalan.
 STARTED=1
-if helper_cmd "$START_JSON" 30; then
+if helper_cmd "$START_JSON" 180; then
   echo "start_tun diterima helper (starting); polling status sampai connected/error"
 else
   rc=$?

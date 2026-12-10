@@ -16,7 +16,9 @@ use usque_logic::{Settings, Transport};
 pub const DEFAULT_SOCKET_PATH: &str = "/run/usque-gui/helper.sock";
 pub const SOCKET_ENV: &str = "USQUE_HELPER_SOCKET";
 
-const START_TIMEOUT: Duration = Duration::from_secs(45);
+/// Batas baca balasan start_tun: otorisasi polkit sinkron di handler
+/// bisa menunggu prompt manusia, jadi longgar (180 detik).
+const START_TIMEOUT: Duration = Duration::from_secs(180);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(10);
 /// stop_tun di helper menunggu thread start selesai (join) sebelum
 /// cleanup, jadi balasannya bisa lama; beri batas longgar.

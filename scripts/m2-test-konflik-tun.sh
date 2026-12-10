@@ -211,7 +211,7 @@ print(json.dumps({
   'connect_port':int(sys.argv[4]),'endpoint':sys.argv[3],'dns':dns,
 }))" "$TRANSPORT" "$SNI" "$ENDPOINT" "$PORT" "$CORE" "$CONFIG" "$DNS_V4" "$DNS_V6")"
 echo "-- kirim start_tun (diharapkan DITOLAK): $START_JSON"
-RESP="$(helper_cmd "$START_JSON" 30)"
+RESP="$(helper_cmd "$START_JSON" 180)"
 RC=$?
 echo "-- respons start_tun --"
 echo "$RESP"

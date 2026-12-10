@@ -862,6 +862,8 @@ pub enum MockCoreBehavior {
     NeverConnect,
     /// Mengirim event error.
     ErrorEvent(String),
+    /// Error transien lalu connected (retry internal core).
+    ErrorThenConnect(String),
     /// Langsung keluar.
     DieImmediately,
 }
@@ -928,6 +930,10 @@ impl CoreSpawner for MockCoreSpawner {
             MockCoreBehavior::ErrorEvent(msg) => {
                 let _ = tx.send(CoreEvent::Error(msg.clone()));
             }
+            MockCoreBehavior::ErrorThenConnect(msg) => {
+                let _ = tx.send(CoreEvent::Error(msg.clone()));
+                let _ = tx.send(CoreEvent::Connected);
+            }
             MockCoreBehavior::DieImmediately => {
                 self.kill_switch.store(true, Ordering::SeqCst);
             }
@@ -946,7 +952,28 @@ impl CoreSpawner for MockCoreSpawner {
 // ---------------------------------------------------------------------------
 
 pub trait PolkitChecker: Send {
-    fn authorize(&mut self, pid: u32) -> Result<(), String>;
+    /// `starttime` = field 22 /proc/<pid>/stat saat koneksi diterima;
+    /// diteruskan ke pkcheck sebagai `--process <pid>,<starttime>` agar
+    /// subjek polkit tidak tertukar pid reuse.
+    fn authorize(&mut self, pid: u32, starttime: Option<u64>) -> Result<(), String>;
+}
+
+/// Argumen `--process` pkcheck: `pid,starttime` bila starttime ada.
+pub fn pkcheck_process_arg(pid: u32, starttime: Option<u64>) -> String {
+    match starttime {
+        Some(st) => format!("{pid},{st}"),
+        None => pid.to_string(),
+    }
+}
+
+/// Start time proses (field 22 /proc/<pid>/stat, clock ticks sejak boot).
+/// None bila /proc tidak terbaca (proses sudah mati / format tak dikenal).
+pub fn process_starttime(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm di dalam kurung bisa berisi spasi/kurung; field sesudah ") "
+    // adalah field 3..; starttime adalah field 22 => indeks 19 sesudah comm.
+    let after_comm = stat.rsplit_once(") ")?.1;
+    after_comm.split_whitespace().nth(19)?.parse().ok()
 }
 
 /// Polkit nyata lewat `pkcheck`. Exit 0 = izinkan; pkcheck tidak ditemukan
@@ -954,7 +981,8 @@ pub trait PolkitChecker: Send {
 pub struct SystemPolkit;
 
 impl PolkitChecker for SystemPolkit {
-    fn authorize(&mut self, pid: u32) -> Result<(), String> {
+    fn authorize(&mut self, pid: u32, starttime: Option<u64>) -> Result<(), String> {
+        let process_arg = pkcheck_process_arg(pid, starttime);
         let out = std::process::Command::new("pkcheck")
             // -u: izinkan interaksi pengguna. Tanpa -u, action
             // auth_admin_keep selalu gagal "Authorization requires
@@ -965,7 +993,7 @@ impl PolkitChecker for SystemPolkit {
                 "--action-id",
                 POLKIT_ACTION,
                 "--process",
-                &pid.to_string(),
+                &process_arg,
             ])
             .output()
             .map_err(|e| {
@@ -992,7 +1020,7 @@ impl PolkitChecker for SystemPolkit {
 pub struct AllowPolkit;
 
 impl PolkitChecker for AllowPolkit {
-    fn authorize(&mut self, _pid: u32) -> Result<(), String> {
+    fn authorize(&mut self, _pid: u32, _starttime: Option<u64>) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1001,7 +1029,7 @@ impl PolkitChecker for AllowPolkit {
 pub struct DenyPolkit;
 
 impl PolkitChecker for DenyPolkit {
-    fn authorize(&mut self, _pid: u32) -> Result<(), String> {
+    fn authorize(&mut self, _pid: u32, _starttime: Option<u64>) -> Result<(), String> {
         Err("polkit menolak (mock)".into())
     }
 }
@@ -1114,7 +1142,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
-            connect_timeout: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(60),
             poll_interval: Duration::from_millis(100),
             kill_grace: Duration::from_secs(3),
         }
@@ -1354,22 +1382,31 @@ impl Engine {
         let deadline = Instant::now() + self.config.connect_timeout;
         let mut iface_ready = false;
         let mut connected = false;
+        // Error core saat spawn bisa transien (mis. pinning x509 gagal
+        // sesaat di endpoint anycast lalu core retry internal; terbukti
+        // di Tes 1 mesin BlueHat: CLI dengan config sama terhubung).
+        // Error dicatat sebagai last_error dan penantian dilanjutkan;
+        // gagal hanya bila core Exited atau deadline habis.
+        let mut last_error: Option<String> = None;
         let wait_result: Result<(), (String, String)> = loop {
             if !iface_ready && self.runner.run("ip", &["link", "show", IFACE]).is_ok() {
                 iface_ready = true;
             }
             // Kuras event yang tersedia.
-            let mut core_error: Option<String> = None;
+            let mut exited: Option<String> = None;
             while let Ok(ev) = core.events().try_recv() {
                 match ev {
                     CoreEvent::Connected => connected = true,
-                    CoreEvent::Error(m) => core_error = Some(m),
-                    CoreEvent::Exited(m) => core_error = Some(m),
+                    CoreEvent::Error(m) => {
+                        self.set_progress("spawn", format!("core error, menunggu retry: {m}"));
+                        last_error = Some(m);
+                    }
+                    CoreEvent::Exited(m) => exited = Some(m),
                     CoreEvent::Disconnected => {}
                 }
             }
-            if let Some(m) = core_error {
-                break Err(("core".to_string(), format!("core melaporkan error: {m}")));
+            if let Some(m) = exited {
+                break Err(("core".to_string(), format!("core keluar: {m}")));
             }
             if let Some(desc) = core.try_wait() {
                 break Err(("core".to_string(), desc));
@@ -1378,10 +1415,14 @@ impl Engine {
                 break Ok(());
             }
             if Instant::now() >= deadline {
+                let suffix = match &last_error {
+                    Some(m) => format!("; error terakhir core: {m}"),
+                    None => String::new(),
+                };
                 break Err((
                     "timeout".to_string(),
                     format!(
-                        "timeout {} detik menunggu core connected (iface_ready={iface_ready}, connected={connected})",
+                        "timeout {} detik menunggu core connected (iface_ready={iface_ready}, connected={connected}){suffix}",
                         self.config.connect_timeout.as_secs_f64()
                     ),
                 ));
@@ -1633,9 +1674,11 @@ impl Engine {
 /// Daemon: handle-handle Arc agar `status` tidak pernah menunggu start.
 ///
 /// `start_tun` asinkron (perbaikan bukti lapangan Tes 1, 10 Desember
-/// 2026): handler memvalidasi, menandai state Starting, lalu thread
-/// start menjalankan polkit → konflik → snapshot → journal → spawn →
-/// apply → verifikasi. Balasan start_tun segera
+/// 2026): handler memvalidasi, mengotorisasi polkit SINKRON selagi
+/// peer masih terhubung (klien berumur pendek keluar sesudah balasan
+/// starting; pkcheck atas pid mati ditolak), menandai state Starting,
+/// lalu thread start menjalankan konflik → snapshot → journal → spawn
+/// → apply → verifikasi. Balasan start_tun sesudah otorisasi
 /// `{ok:true,state:"starting",stage:"start"}`; hasil akhir dibaca lewat
 /// polling `status` (snapshot bersama, lock singkat per tahap).
 /// `stop_tun` saat Starting menunggu thread start selesai (join) lalu
@@ -1708,7 +1751,13 @@ impl Daemon {
         }
     }
 
-    pub fn handle(&self, cmd: HelperCommand, uid: u32, pid: u32) -> Response {
+    pub fn handle(
+        &self,
+        cmd: HelperCommand,
+        uid: u32,
+        pid: u32,
+        starttime: Option<u64>,
+    ) -> Response {
         match cmd {
             HelperCommand::Status => match self.access.lock().unwrap().check_status(uid) {
                 Ok(()) => self.status_ok_response(),
@@ -1772,16 +1821,38 @@ impl Daemon {
                         );
                     }
                 }
-                self.access.lock().unwrap().record_owner(uid);
                 {
                     let mut snap = self.shared.lock().unwrap();
                     snap.state = State::Starting;
                     snap.stage = "polkit".into();
+                    snap.message = "menunggu otorisasi polkit…".into();
+                }
+                // Otorisasi SINKRON selagi peer masih terhubung: klien
+                // berumur pendek (skrip python per panggilan) keluar
+                // sesudah balasan starting, dan pkcheck atas pid yang
+                // sudah mati ditolak "Not authorized" (bukti Tes 1).
+                // Prompt manusia membuat balasan ini bisa menunggu;
+                // klien memakai timeout baca 180 detik.
+                if let Err(e) = self.polkit.lock().unwrap().authorize(pid, starttime) {
+                    self.engine.lock().unwrap().set_error("polkit", e.clone());
+                    return Response::new(
+                        false,
+                        &State::Error {
+                            stage: "polkit".into(),
+                        },
+                        "polkit",
+                        e,
+                    );
+                }
+                self.access.lock().unwrap().record_owner(uid);
+                {
+                    let mut snap = self.shared.lock().unwrap();
+                    snap.stage = "start".into();
                     snap.message = "memproses start_tun…".into();
                 }
                 let daemon = self.clone();
                 *slot = Some(std::thread::spawn(move || {
-                    daemon.run_start_thread(req, uid, pid);
+                    daemon.run_start_thread(req, uid);
                 }));
                 drop(slot);
                 Response::new(true, &State::Starting, "start", "memproses start_tun…")
@@ -1790,7 +1861,7 @@ impl Daemon {
                 if let Err(e) = self.access.lock().unwrap().check_start_stop(uid) {
                     return self.snapshot_response(false, "otorisasi", e);
                 }
-                if let Err(e) = self.polkit.lock().unwrap().authorize(pid) {
+                if let Err(e) = self.polkit.lock().unwrap().authorize(pid, starttime) {
                     return self.snapshot_response(false, "polkit", e);
                 }
                 // Stop saat Starting: tunggu start tuntas dulu, baru
@@ -1805,14 +1876,10 @@ impl Daemon {
         }
     }
 
-    /// Badan thread start: polkit langkah pertama, lalu engine.start
-    /// (konflik → snapshot → journal → spawn → apply → verifikasi).
-    fn run_start_thread(&self, req: ValidatedStart, uid: u32, pid: u32) {
-        if let Err(e) = self.polkit.lock().unwrap().authorize(pid) {
-            self.engine.lock().unwrap().set_error("polkit", e);
-            self.access.lock().unwrap().clear_owner();
-            return;
-        }
+    /// Badan thread start: engine.start (konflik → snapshot → journal
+    /// → spawn → apply → verifikasi). Otorisasi polkit sudah dilakukan
+    /// sinkron di handler selagi peer hidup.
+    fn run_start_thread(&self, req: ValidatedStart, uid: u32) {
         let _resp = self.engine.lock().unwrap().start(&req, uid);
         match self.snapshot().state {
             State::Connected => spawn_monitor(self.clone()),
@@ -1824,8 +1891,8 @@ impl Daemon {
 
 /// Layani satu koneksi: baca baris JSON, balas satu baris per request.
 pub fn handle_connection(stream: UnixStream, daemon: &Daemon) {
-    let (uid, pid) = match peer_cred(&stream) {
-        Ok(c) => c,
+    let (uid, pid, starttime) = match peer_cred(&stream) {
+        Ok((uid, pid)) => (uid, pid, process_starttime(pid)),
         Err(e) => {
             let mut s = stream;
             let resp = Response::new(false, &State::Disconnected, "otorisasi", e);
@@ -1847,7 +1914,7 @@ pub fn handle_connection(stream: UnixStream, daemon: &Daemon) {
             continue;
         }
         let resp = match serde_json::from_str::<HelperCommand>(&line) {
-            Ok(cmd) => daemon.handle(cmd, uid, pid),
+            Ok(cmd) => daemon.handle(cmd, uid, pid, starttime),
             Err(e) => {
                 daemon.snapshot_response(false, "validasi", format!("request tidak valid: {e}"))
             }
@@ -2396,6 +2463,8 @@ mod tests {
 
     #[test]
     fn core_error_event_cleans_up() {
+        // Error transien tanpa connected sesudahnya: helper menunggu
+        // sampai deadline, lalu gagal timeout dengan last_error.
         let dir = temp_dir("core-error");
         let (mut engine, _shared, _kill) = make_engine(
             &dir,
@@ -2404,8 +2473,28 @@ mod tests {
         );
         let resp = engine.start(&validated(&dir), current_uid());
         assert!(!resp.ok);
-        assert_eq!(resp.stage, "core");
+        assert_eq!(resp.stage, "timeout");
+        assert!(
+            resp.message.contains("connect_failed timeout"),
+            "{}",
+            resp.message
+        );
         assert!(!dir.join("journal.json").exists());
+    }
+
+    #[test]
+    fn core_error_then_connected_start_succeeds() {
+        // Bukti lapangan Tes 1: error x509 sesaat lalu core retry dan
+        // connected — start tidak boleh gagal pada error pertama.
+        let dir = temp_dir("core-error-lalu-connected");
+        let (mut engine, _shared, _kill) = make_engine(
+            &dir,
+            MockState::dry_run(),
+            MockCoreBehavior::ErrorThenConnect("connect_failed x509: different public key".into()),
+        );
+        let resp = engine.start(&validated(&dir), current_uid());
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(engine.state().as_str(), "connected");
     }
 
     #[test]
@@ -2477,23 +2566,64 @@ mod tests {
             EngineConfig::fast(),
         );
         let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(DenyPolkit));
-        // Start asinkron: balasan segera starting; penolakan polkit
-        // muncul lewat status sebagai Error stage polkit.
-        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1234);
-        assert!(resp.ok, "{resp:?}");
-        assert_eq!(resp.state, "starting");
-        assert_eq!(resp.stage, "start");
+        // Otorisasi sinkron selagi peer hidup: penolakan dibalas
+        // seketika (bukan starting), tanpa thread start.
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1234, None);
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.state, "error");
+        assert_eq!(resp.stage, "polkit");
         daemon.wait_start_done();
-        let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234);
+        let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234, None);
         assert!(!resp.ok);
         assert_eq!(resp.state, "error");
         assert_eq!(resp.stage, "polkit");
         assert!(shared.lock().unwrap().calls.is_empty());
         // Status tidak butuh polkit: tetap dijawab (state Error polkit
         // dilaporkan apa adanya, bukan ditolak otorisasi).
-        let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234);
+        let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234, None);
         assert_eq!(resp.state, "error");
         assert_eq!(resp.stage, "polkit");
+    }
+
+    #[test]
+    fn polkit_authorize_sync_before_starting_with_pid_starttime() {
+        // Bukti Tes 1: klien skrip keluar sesudah balasan starting,
+        // jadi authorize harus sudah terjadi SEBELUM balasan itu,
+        // dengan subjek pid,starttime.
+        struct RecordingPolkit {
+            #[allow(clippy::type_complexity)]
+            calls: Arc<Mutex<Vec<(u32, Option<u64>)>>>,
+        }
+        impl PolkitChecker for RecordingPolkit {
+            fn authorize(&mut self, pid: u32, starttime: Option<u64>) -> Result<(), String> {
+                self.calls.lock().unwrap().push((pid, starttime));
+                Ok(())
+            }
+        }
+        let dir = temp_dir("polkit-sync");
+        let (core, config) = make_core_config(&dir);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let engine = Engine::new(
+            Box::new(MockRunner::dry_run()),
+            Box::new(MockCoreSpawner::new(MockCoreBehavior::Connect)),
+            dir.join("journal.json"),
+            EngineConfig::fast(),
+        );
+        let daemon = Daemon::new(
+            engine,
+            AccessControl::new(vec![]),
+            Box::new(RecordingPolkit {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 4321, Some(777));
+        assert!(resp.ok && resp.state == "starting", "{resp:?}");
+        // Saat balasan starting diterima klien, authorize sudah tuntas.
+        assert_eq!(*calls.lock().unwrap(), vec![(4321, Some(777))]);
+        daemon.wait_start_done();
+        assert_eq!(pkcheck_process_arg(4321, Some(777)), "4321,777");
+        assert_eq!(pkcheck_process_arg(4321, None), "4321");
+        assert!(process_starttime(std::process::id()).is_some());
     }
 
     #[test]
@@ -2501,10 +2631,10 @@ mod tests {
         let dir = temp_dir("uid-asing-list");
         let (core, config) = make_core_config(&dir);
         let daemon = Daemon::dry_run(dir.join("journal.json"), vec![current_uid()]);
-        let resp = daemon.handle(start_cmd(&core, &config), current_uid() + 9999, 1234);
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid() + 9999, 1234, None);
         assert!(!resp.ok);
         assert_eq!(resp.stage, "otorisasi");
-        let resp = daemon.handle(HelperCommand::Status, current_uid() + 9999, 1234);
+        let resp = daemon.handle(HelperCommand::Status, current_uid() + 9999, 1234, None);
         assert!(!resp.ok);
         assert_eq!(resp.stage, "otorisasi");
     }
@@ -2516,26 +2646,30 @@ mod tests {
         let uid = current_uid();
         let daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
         // Sebelum ada pemilik, status uid mana pun boleh.
-        assert!(daemon.handle(HelperCommand::Status, uid + 9999, 1).ok);
+        assert!(daemon.handle(HelperCommand::Status, uid + 9999, 1, None).ok);
         // Start oleh uid → jadi pemilik (asinkron: tunggu thread start).
-        let resp = daemon.handle(start_cmd(&core, &config), uid, 1);
+        let resp = daemon.handle(start_cmd(&core, &config), uid, 1, None);
         assert!(resp.ok, "{}", resp.message);
         assert_eq!(resp.state, "starting");
         daemon.wait_start_done();
-        let resp = daemon.handle(HelperCommand::Status, uid, 1);
+        let resp = daemon.handle(HelperCommand::Status, uid, 1, None);
         assert!(resp.ok && resp.state == "connected", "{resp:?}");
         // UID asing ditolak untuk status & stop.
         assert_eq!(
-            daemon.handle(HelperCommand::Status, uid + 9999, 1).stage,
+            daemon
+                .handle(HelperCommand::Status, uid + 9999, 1, None)
+                .stage,
             "otorisasi"
         );
         assert_eq!(
-            daemon.handle(HelperCommand::StopTun, uid + 9999, 1).stage,
+            daemon
+                .handle(HelperCommand::StopTun, uid + 9999, 1, None)
+                .stage,
             "otorisasi"
         );
         // Pemilik stop → pemilik dihapus.
-        assert!(daemon.handle(HelperCommand::StopTun, uid, 1).ok);
-        assert!(daemon.handle(HelperCommand::Status, uid + 9999, 1).ok);
+        assert!(daemon.handle(HelperCommand::StopTun, uid, 1, None).ok);
+        assert!(daemon.handle(HelperCommand::Status, uid + 9999, 1, None).ok);
     }
 
     #[test]
@@ -2547,7 +2681,7 @@ mod tests {
         if let HelperCommand::StartTun { sni, .. } = &mut cmd {
             *sni = "a;rm".into();
         }
-        let resp = daemon.handle(cmd, current_uid(), 1);
+        let resp = daemon.handle(cmd, current_uid(), 1, None);
         assert!(!resp.ok);
         assert_eq!(resp.stage, "validasi");
     }
@@ -2557,14 +2691,14 @@ mod tests {
         let dir = temp_dir("async-start");
         let (core, config) = make_core_config(&dir);
         let daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
-        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1);
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1, None);
         assert!(resp.ok, "{resp:?}");
         assert_eq!(resp.state, "starting");
         assert_eq!(resp.stage, "start");
         // Status bisa dibaca selama start berjalan (tidak terblokir).
         let mut connected = false;
         for _ in 0..200 {
-            let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+            let st = daemon.handle(HelperCommand::Status, current_uid(), 1, None);
             if st.state == "connected" {
                 connected = true;
                 break;
@@ -2574,7 +2708,11 @@ mod tests {
         }
         assert!(connected, "status tidak pernah connected");
         daemon.wait_start_done();
-        assert!(daemon.handle(HelperCommand::StopTun, current_uid(), 1).ok);
+        assert!(
+            daemon
+                .handle(HelperCommand::StopTun, current_uid(), 1, None)
+                .ok
+        );
     }
 
     #[test]
@@ -2589,13 +2727,13 @@ mod tests {
             EngineConfig::fast(),
         );
         let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
-        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1);
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1, None);
         assert_eq!(resp.state, "starting");
         // Selama menunggu core (timeout 300ms), status harus menunjukkan
         // stage spawn — bukti stage diperbarui per tahap.
         let mut saw_spawn = false;
         for _ in 0..200 {
-            let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+            let st = daemon.handle(HelperCommand::Status, current_uid(), 1, None);
             if st.state == "starting" && st.stage == "spawn" {
                 saw_spawn = true;
                 break;
@@ -2607,7 +2745,7 @@ mod tests {
         }
         assert!(saw_spawn, "stage spawn tidak pernah terlihat di status");
         daemon.wait_start_done();
-        let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+        let st = daemon.handle(HelperCommand::Status, current_uid(), 1, None);
         assert_eq!(st.state, "error");
         assert_eq!(st.stage, "timeout");
     }
@@ -2625,10 +2763,10 @@ mod tests {
         let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
         assert!(
             daemon
-                .handle(start_cmd(&core, &config), current_uid(), 1)
+                .handle(start_cmd(&core, &config), current_uid(), 1, None)
                 .ok
         );
-        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1);
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1, None);
         assert!(!resp.ok, "{resp:?}");
         assert_eq!(resp.stage, "state");
         daemon.wait_start_done();
@@ -2649,16 +2787,16 @@ mod tests {
         let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
         assert!(
             daemon
-                .handle(start_cmd(&core, &config), current_uid(), 1)
+                .handle(start_cmd(&core, &config), current_uid(), 1, None)
                 .ok
         );
         // Stop saat Starting: menunggu thread start (timeout core) lalu
         // cleanup; hasil akhir disconnected, journal terhapus, route bersih.
-        let resp = daemon.handle(HelperCommand::StopTun, current_uid(), 1);
+        let resp = daemon.handle(HelperCommand::StopTun, current_uid(), 1, None);
         assert!(resp.ok, "{resp:?}");
         assert_eq!(resp.state, "disconnected");
         assert!(!dir.join("journal.json").exists());
-        let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+        let st = daemon.handle(HelperCommand::Status, current_uid(), 1, None);
         assert_eq!(st.state, "disconnected");
         let calls = shared.lock().unwrap().calls.clone();
         assert!(
