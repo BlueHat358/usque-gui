@@ -4,7 +4,7 @@
 //!   jalan); tanpa tray (tidak ada StatusNotifier host) X menutup
 //!   proses seperti biasa dan daemon helper tetap persisten.
 //! - Menu tray "Putuskan": stop TUN/proxy + cleanup, GUI tetap hidup.
-//! - Menu tray "Keluar": ABSOLUT — putuskan + cleanup terverifikasi,
+//! - Menu tray "Stop & Keluar": ABSOLUT — putuskan + cleanup terverifikasi,
 //!   baru keluar proses; cleanup gagal → jendela ditampilkan dengan
 //!   error dan proses TIDAK keluar.
 //!
@@ -104,7 +104,7 @@ pub fn on_tray_disconnect(state: &State) -> DisconnectAction {
     }
 }
 
-/// Yang terjadi saat menu tray "Keluar" dipilih.
+/// Yang terjadi saat menu tray "Stop & Keluar" dipilih.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuitAction {
     /// Tidak ada sesi aktif yang perlu dibersihkan: keluar sekarang.

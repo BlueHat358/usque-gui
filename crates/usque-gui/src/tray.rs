@@ -3,7 +3,7 @@
 //!
 //! Semantik (keputusan BlueHat 9 Desember 2026, logika murni di
 //! `usque_logic::tray`): X jendela menyembunyikan ke tray; menu
-//! "Putuskan" stop + cleanup, GUI tetap hidup; menu "Keluar" absolut
+//! "Putuskan" stop + cleanup, GUI tetap hidup; menu "Stop & Keluar" absolut
 //! (putuskan + cleanup terverifikasi, baru keluar). Tanpa
 //! StatusNotifier host, spawn gagal → GUI jalan normal dan X menutup
 //! proses seperti sebelumnya (daemon helper tetap persisten).
@@ -117,12 +117,16 @@ impl Tray for UsqueTray {
             .into(),
             StandardItem {
                 label: "Putuskan".into(),
+                // Hanya relevan saat ada sesi aktif; saat terputus
+                // menu dinonaktifkan agar tidak membingungkan.
+                enabled: self.icon != TrayIconKind::Disconnected,
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::Disconnect)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Keluar".into(),
+                // Satu aksi: stop + cleanup terverifikasi, lalu keluar.
+                label: "Stop & Keluar".into(),
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::Quit)),
                 ..Default::default()
             }
