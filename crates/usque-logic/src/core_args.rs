@@ -114,12 +114,14 @@ mod tests {
         assert_eq!(args[0], "socks");
         assert!(args.windows(2).any(|w| w == ["-b", "127.0.0.1"]));
         assert!(args.contains(&"--status-json".to_string()));
-        assert!(!args.contains(&"--http2".to_string()));
+        // Bawaan dari-nol adalah HTTP/2 (keputusan M0).
+        assert!(args.contains(&"--http2".to_string()));
     }
 
     #[test]
     fn winner_http2_sni_produces_m0_flags() {
         let s = Settings {
+            transport: crate::settings::Transport::Auto,
             winner: Some(Winner {
                 transport: Transport::Http2,
                 connect_port: 443,

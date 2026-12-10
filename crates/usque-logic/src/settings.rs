@@ -95,7 +95,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            transport: Transport::Auto,
+            // HTTP/2 adalah bawaan (keputusan M0: transport terkunci
+            // HTTP/2 443 + SNI bug yang dapat diganti). Auto tanpa
+            // winner diagnosa jatuh ke QUIC + SNI default, yang di
+            // jaringan kuota-aplikasi tidak handshake — user baru
+            // dari-nol akan gagal di langkah Tes wizard. Auto tetap
+            // tersedia sebagai pilihan eksplisit sesudah diagnosa.
+            transport: Transport::Http2,
             sni_bug: String::new(),
             endpoint_v4: "162.159.198.2".to_string(),
             connect_port: 443,
@@ -199,6 +205,9 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.bind, "127.0.0.1");
         assert_eq!(s.proxy_port, 1080);
+        // Bawaan dari-nol: HTTP/2 (bukan Auto→QUIC+SNI default).
+        assert_eq!(s.transport, Transport::Http2);
+        assert_eq!(s.effective_transport(), Transport::Http2);
         assert!(s.validate().is_ok());
     }
 
@@ -229,6 +238,7 @@ mod tests {
     #[test]
     fn winner_wins_under_auto() {
         let mut s = Settings {
+            transport: Transport::Auto,
             winner: Some(Winner {
                 transport: Transport::Http2,
                 connect_port: 443,

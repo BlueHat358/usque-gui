@@ -668,6 +668,7 @@ mod tests {
     #[test]
     fn start_request_carries_winner_http2_sni_and_port() {
         let settings = Settings {
+            transport: Transport::Auto,
             winner: Some(Winner {
                 transport: Transport::Http2,
                 connect_port: 8443,
