@@ -4,31 +4,76 @@
 # sebelum ditimpa. Lihat docs/M2-TEST.md untuk urutan tes sesudah install.
 #
 # Pemakaian: sudo bash scripts/install-helper-dev.sh [DIR_ARTIFACT] [--yes]
+#              [--prompt-polkit] [--user <username>]
 #   DIR_ARTIFACT default ./dist, berisi: usque-gui, usque-helper,
 #   usque-core-dev (fallback diterima: usque-core, usque).
+#   Default (F20): pasang rule polkit khusus user penginstall agar
+#   start/stop TUN sesudah install tanpa prompt password.
+#   --prompt-polkit: lewati rule (perilaku lama auth_admin_keep).
+#   --user <username>: user pemilik rule (default $SUDO_USER).
 set -euo pipefail
 
 YES=0
+PROMPT_POLKIT=0
+RULE_USER=""
 ARTIFACT_DIR="./dist"
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --yes) YES=1 ;;
+    --prompt-polkit) PROMPT_POLKIT=1 ;;
+    --user)
+      shift
+      [ "$#" -gt 0 ] || { echo "--user butuh nilai username"; exit 1; }
+      RULE_USER="$1"
+      ;;
+    --user=*) RULE_USER="${1#--user=}" ;;
     -h|--help)
-      echo "Pemakaian: sudo bash scripts/install-helper-dev.sh [DIR_ARTIFACT] [--yes]"
+      echo "Pemakaian: sudo bash scripts/install-helper-dev.sh [DIR_ARTIFACT] [--yes] [--prompt-polkit] [--user <username>]"
       echo "  DIR_ARTIFACT default ./dist (berisi usque-gui, usque-helper, usque-core-dev)"
+      echo "  --prompt-polkit: jangan pasang rule tanpa-prompt (prompt auth_admin_keep seperti semula)"
+      echo "  --user <username>: user pemilik rule polkit (default: \$SUDO_USER)"
       exit 0
       ;;
-    -*) echo "argumen tidak dikenal: $arg (pakai --help)"; exit 1 ;;
-    *) ARTIFACT_DIR="$arg" ;;
+    -*) echo "argumen tidak dikenal: $1 (pakai --help)"; exit 1 ;;
+    *) ARTIFACT_DIR="$1" ;;
   esac
+  shift
 done
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UNIT_SRC="$REPO_ROOT/packaging/systemd/usque-helper.service"
 POLICY_SRC="$REPO_ROOT/packaging/polkit/id.bluehat.usque-gui.helper.policy"
+RULE_TEMPLATE="$REPO_ROOT/packaging/polkit/49-usque-gui.rules.in"
+RULE_DEST="/etc/polkit-1/rules.d/49-usque-gui.rules"
 SOCKET="/run/usque-gui/helper.sock"
 JOURNAL="/var/lib/usque-gui/journal.json"
 TS="$(date +%Y%m%d-%H%M%S)"
+
+# --- user pemilik rule polkit (F20) --------------------------------------
+# Rule hanya dipasang untuk satu user: penginstall (--user atau
+# $SUDO_USER). Username divalidasi ketat sebelum masuk file rule
+# (file rule adalah kode JavaScript polkit; karakter aneh tidak boleh
+# lolos ke dalamnya).
+if [ "$PROMPT_POLKIT" != "1" ]; then
+  if [ -z "$RULE_USER" ]; then
+    RULE_USER="${SUDO_USER:-}"
+  fi
+  if [ -z "$RULE_USER" ]; then
+    echo "STOP: tidak bisa menentukan user pemilik rule polkit."
+    echo "Jalankan lewat sudo dari user desktopmu, atau beri --user <username>,"
+    echo "atau pakai --prompt-polkit untuk perilaku prompt lama."
+    exit 1
+  fi
+  if ! printf '%s' "$RULE_USER" | grep -Eq '^[a-z_][a-z0-9_-]*$'; then
+    echo "STOP: username tidak valid untuk rule polkit: '$RULE_USER'"
+    echo "Pola yang diterima: ^[a-z_][a-z0-9_-]*\$"
+    exit 1
+  fi
+  if ! id -u "$RULE_USER" >/dev/null 2>&1; then
+    echo "STOP: user '$RULE_USER' tidak ditemukan di sistem ini."
+    exit 1
+  fi
+fi
 
 if [ "$(id -u)" != "0" ]; then
   echo "STOP: skrip ini memasang file sistem dan harus jalan sebagai root."
@@ -60,13 +105,30 @@ missing=0
 [ -n "$CORE_SRC" ] || { echo "artifact core tidak ditemukan di $ARTIFACT_DIR (cari: usque-core-dev/usque-core/usque)"; missing=1; }
 [ -f "$UNIT_SRC" ] || { echo "file packaging tidak ditemukan: $UNIT_SRC"; missing=1; }
 [ -f "$POLICY_SRC" ] || { echo "file packaging tidak ditemukan: $POLICY_SRC"; missing=1; }
+if [ "$PROMPT_POLKIT" != "1" ]; then
+  [ -f "$RULE_TEMPLATE" ] || { echo "template rule polkit tidak ditemukan: $RULE_TEMPLATE"; missing=1; }
+fi
 [ "$missing" = "0" ] || { echo "Unduh/ekstrak artifact dev dulu, lalu ulangi. Tidak ada yang diubah."; exit 1; }
 
-cat <<'PENJELASAN'
+if [ "$PROMPT_POLKIT" = "1" ]; then
+  RULE_EXPLAIN="  Rule polkit tanpa-prompt: TIDAK dipasang (--prompt-polkit).
+  Start/stop TUN akan meminta password admin (auth_admin_keep)."
+else
+  RULE_EXPLAIN="  Rule polkit tanpa-prompt (F20):
+    template      -> $RULE_TEMPLATE
+    terpasang ke  -> $RULE_DEST
+    isi rule      -> action id.bluehat.usque-gui.helper = YES hanya
+                     untuk user '$RULE_USER' pada sesi lokal aktif.
+  Sesudah install ini, user '$RULE_USER' bisa start/stop TUN tanpa
+  prompt password lagi (password hanya diminta sekali: sudo install
+  ini). Prompt kembali bila rule dihapus / install --prompt-polkit."
+fi
+
+cat <<PENJELASAN
 == Install dev Usque GUI + helper M2 ==
 
 FUNGSI
-  Memasang tiga binary dan dua file sistem:
+  Memasang tiga binary dan file sistem:
     usque-helper  -> /usr/lib/usque-gui/usque-helper   (daemon root via systemd)
     usque-gui     -> /usr/lib/usque-gui/usque-gui      (GUI user biasa)
     core Go       -> /usr/lib/usque-gui/usque-core     (di-spawn GUI/helper)
@@ -76,6 +138,7 @@ FUNGSI
     symlink       -> /usr/local/bin/usque-gui -> /usr/lib/usque-gui/usque-gui
     unit systemd  -> /usr/lib/systemd/system/usque-helper.service
     policy polkit -> /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy
+$RULE_EXPLAIN
   Lalu: systemctl daemon-reload + enable + restart usque-helper
   (restart memastikan binary baru yang jalan, bukan daemon lama).
   Helper hanya mengubah route/DNS saat kamu connect TUN dari GUI/tes;
@@ -85,6 +148,15 @@ RISIKO
   - Helper berjalan sebagai root dan kelak mengubah route/DNS saat TUN
     dinyalakan; tes TUN wajib persetujuan dulu dan TUN/VPN lain harus mati
     (kecuali tes konflik). Rollback manual ada di docs/M2-TEST.md.
+  - Bila rule polkit tanpa-prompt terpasang, proses APA PUN yang
+    berjalan sebagai user pemilik rule pada sesi lokal aktif bisa
+    start/stop TUN lewat helper tanpa password. Ini setara model
+    privilege sekali-pasang seperti setcap core Throne. Helper tetap
+    memvalidasi peer UID socket (hanya pemilik sesi yang dicatat) dan
+    enum perintah tertutup (start/stop/status saja, tanpa shell
+    bebas), tetapi prompt password sebagai gerbang tambahan hilang.
+    Bila itu tidak diinginkan, batalkan dan ulangi dengan
+    --prompt-polkit.
   - /usr/local/bin/usque TIDAK dibuat: nama "usque" di PATH bisa menaungi
     CLI usque dari AUR yang dipakai skrip M0. GUI menemukan core lewat
     symlink sibling di atas, jadi PATH tidak perlu disentuh.
@@ -95,8 +167,9 @@ BACKUP
 
 CARA KEMBALI (uninstall)
   sudo bash scripts/uninstall-helper-dev.sh
-  Menghentikan+menonaktifkan helper, menghapus unit/policy/binary di atas,
-  lalu daemon-reload. Reboot juga selalu membersihkan route/DNS runtime.
+  Menghentikan+menonaktifkan helper, menghapus unit/policy/binary/rule
+  polkit di atas, lalu daemon-reload. Reboot juga selalu membersihkan
+  route/DNS runtime.
 PENJELASAN
 
 echo "Artifact: GUI=$GUI_SRC HELPER=$HELPER_SRC CORE=$CORE_SRC"
@@ -144,6 +217,30 @@ install_symlink /usr/lib/usque-gui/usque-gui /usr/local/bin/usque-gui
 install_file "$UNIT_SRC" /usr/lib/systemd/system/usque-helper.service 0644
 install_file "$POLICY_SRC" /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy 0644
 
+# --- rule polkit tanpa-prompt (F20) --------------------------------------
+if [ "$PROMPT_POLKIT" = "1" ]; then
+  if [ -f "$RULE_DEST" ]; then
+    backup_file "$RULE_DEST"
+    rm -f "$RULE_DEST"
+    echo "hapus rule tanpa-prompt (mode --prompt-polkit): $RULE_DEST"
+  else
+    echo "rule tanpa-prompt: tidak dipasang (--prompt-polkit)"
+  fi
+else
+  mkdir -p /etc/polkit-1/rules.d
+  RULE_TMP="$(mktemp)"
+  # Username sudah divalidasi ^[a-z_][a-z0-9_-]*$ di atas, aman untuk sed.
+  sed "s/@USQUE_USER@/$RULE_USER/g" "$RULE_TEMPLATE" > "$RULE_TMP"
+  if grep -q '@USQUE_USER@' "$RULE_TMP"; then
+    echo "STOP: render rule polkit gagal (placeholder tersisa)."
+    rm -f "$RULE_TMP"
+    exit 1
+  fi
+  install_file "$RULE_TMP" "$RULE_DEST" 0644
+  rm -f "$RULE_TMP"
+  echo "rule polkit: user '$RULE_USER' boleh start/stop TUN tanpa prompt"
+fi
+
 systemctl daemon-reload
 systemctl enable usque-helper
 # restart (bukan --now): daemon lama yang masih jalan harus diganti
@@ -174,6 +271,30 @@ if [ "$ok" != "1" ]; then
   echo "Verifikasi gagal. Lihat log: journalctl -u usque-helper -n 50 --no-pager"
   echo "Cara kembali: sudo bash scripts/uninstall-helper-dev.sh"
   exit 1
+fi
+
+# Verifikasi rule polkit (best-effort, tidak menggagalkan install):
+# pkcheck sebagai user pemilik rule diharapkan exit 0 tanpa prompt.
+# Konteks sesi runuser bisa berbeda dari sesi grafis (subject.active/
+# local mungkin false di luar sesi logind pengguna), jadi kegagalan di
+# sini adalah peringatan untuk dibuktikan lewat connect TUN pertama,
+# bukan bukti rule rusak.
+if [ "$PROMPT_POLKIT" != "1" ]; then
+  sleep 1
+  if command -v runuser >/dev/null 2>&1 && command -v pkcheck >/dev/null 2>&1; then
+    if runuser -u "$RULE_USER" -- bash -c 'pkcheck --action-id id.bluehat.usque-gui.helper --process $$' >/dev/null 2>&1; then
+      echo "polkit rule: pkcheck sebagai '$RULE_USER' exit 0 (tanpa prompt) — LULUS"
+    else
+      echo "PERINGATAN: pkcheck sebagai '$RULE_USER' belum exit 0 dari konteks runuser."
+      echo "Rule terpasang di $RULE_DEST; polkit memuat ulang rules.d otomatis."
+      echo "Buktikan lewat connect TUN pertama dari GUI/tes: prompt seharusnya"
+      echo "tidak muncul. Bila prompt tetap muncul, periksa isi rule dan"
+      echo "journalctl -u polkit."
+    fi
+  else
+    echo "PERINGATAN: runuser/pkcheck tidak tersedia; verifikasi rule dilewati."
+    echo "Rule terpasang di $RULE_DEST untuk user '$RULE_USER'."
+  fi
 fi
 
 cat <<'LANJUT'

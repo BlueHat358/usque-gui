@@ -1,0 +1,24 @@
+// Rule polkit Usque GUI (F20): otorisasi sekali saat install.
+//
+// File ini dirender install-helper-dev.sh dari template
+// packaging/polkit/49-usque-gui.rules.in (placeholder @USQUE_USER@
+// diganti username penginstall yang tervalidasi) lalu dipasang ke
+// /etc/polkit-1/rules.d/49-usque-gui.rules.
+//
+// Efek: user tersebut, pada sesi lokal aktif, boleh start/stop TUN
+// lewat helper tanpa prompt password lagi. Helper tetap memvalidasi
+// peer UID socket (pemilik sesi) dan enum perintah tertutup, jadi
+// rule ini hanya menghilangkan prompt, bukan validasi lain.
+// Setara model privilege sekali-pasang (mis. setcap core Throne).
+//
+// Cara kembali ke prompt per aksi: hapus file ini (atau install
+// ulang dengan --prompt-polkit), lalu action kembali ke default
+// auth_admin_keep dari policy.
+polkit.addRule(function(action, subject) {
+    if (action.id == "id.bluehat.usque-gui.helper" &&
+        subject.user == "@USQUE_USER@" &&
+        subject.active &&
+        subject.local) {
+        return polkit.Result.YES;
+    }
+});

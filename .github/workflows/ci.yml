@@ -21,6 +21,17 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Skrip shell — sintaks + render rule polkit (F20)
+        run: |
+          for f in scripts/*.sh; do bash -n "$f" || { echo "::error::bash -n gagal: $f"; exit 1; }; done
+          sed "s/@USQUE_USER@/pengguna_uji/g" packaging/polkit/49-usque-gui.rules.in > /tmp/49-usque-gui.rules
+          grep -q 'subject.user == "pengguna_uji"' /tmp/49-usque-gui.rules || { echo "::error::render rule: username tidak masuk"; exit 1; }
+          grep -q 'action.id == "id.bluehat.usque-gui.helper"' /tmp/49-usque-gui.rules || { echo "::error::render rule: action id hilang"; exit 1; }
+          grep -q 'subject.active' /tmp/49-usque-gui.rules && grep -q 'subject.local' /tmp/49-usque-gui.rules || { echo "::error::render rule: syarat sesi hilang"; exit 1; }
+          grep -q 'polkit.Result.YES' /tmp/49-usque-gui.rules || { echo "::error::render rule: Result.YES hilang"; exit 1; }
+          if grep -q '@USQUE_USER@' /tmp/49-usque-gui.rules; then echo "::error::render rule: placeholder tersisa"; exit 1; fi
+          echo "render rule polkit OK"
+
       - name: Apply core patches (status JSON + redaksi)
         run: bash scripts/apply-core-patches.sh
 

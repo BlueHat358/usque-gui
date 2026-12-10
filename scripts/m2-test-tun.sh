@@ -239,7 +239,7 @@ print(json.dumps({
   'connect_port':int(sys.argv[4]),'endpoint':sys.argv[3],'dns':dns,
 }))" "$TRANSPORT" "$SNI" "$ENDPOINT" "$PORT" "$CORE" "$CONFIG" "$DNS_V4" "$DNS_V6")"
 echo "-- kirim start_tun: $START_JSON"
-echo "(prompt polkit auth_admin_keep mungkin muncul; setujui untuk melanjutkan)"
+echo "(dengan rule F20 prompt polkit tidak muncul; mode --prompt-polkit: setujui prompt bila muncul)"
 # start_tun asinkron: balasan segera {state:"starting"}; hasil akhir
 # dibaca lewat polling status. STARTED tetap 1 sesudah terkirim agar
 # trap cleanup mengirim stop_tun bila start gagal di tengah jalan.

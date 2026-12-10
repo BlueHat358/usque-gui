@@ -24,6 +24,7 @@ SOCKET="/run/usque-gui/helper.sock"
 JOURNAL="/var/lib/usque-gui/journal.json"
 UNIT="/usr/lib/systemd/system/usque-helper.service"
 POLICY="/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy"
+RULE="/etc/polkit-1/rules.d/49-usque-gui.rules"
 LIBDIR="/usr/lib/usque-gui"
 GUI_LINK="/usr/local/bin/usque-gui"
 
@@ -38,13 +39,16 @@ cat <<'PENJELASAN'
 
 FUNGSI
   Menghentikan+menonaktifkan usque-helper, menghapus unit systemd, policy
-  polkit, /usr/lib/usque-gui, dan symlink /usr/local/bin/usque-gui, lalu
-  systemctl daemon-reload.
+  polkit, rule polkit tanpa-prompt (F20), /usr/lib/usque-gui, dan symlink
+  /usr/local/bin/usque-gui, lalu systemctl daemon-reload. Sesudah uninstall,
+  otorisasi TUN tanpa password ikut hilang (privilege sekali-pasang dicabut).
 
 RISIKO / YANG TIDAK DIHAPUS
   - Config WARP ~/.config/usque-gui TIDAK dihapus (hapus manual bila mau).
   - File backup *.bak-<timestamp> dari install TIDAK dihapus; daftarnya
-    dicetak di akhir agar bisa dibersihkan manual.
+    dicetak di akhir agar bisa dibersihkan manual. Pengecualian: backup
+    rule polkit ikut dihapus bersama rule-nya (keputusan F20: uninstall
+    bersih mencabut privilege tanpa sisa).
   - /var/lib/usque-gui (journal) TIDAK dihapus otomatis: bila journal
     masih ada, route/DNS mungkin masih perlu dibersihkan (lihat peringatan
     di bawah dan rollback manual docs/M2-TEST.md).
@@ -114,6 +118,19 @@ systemctl disable usque-helper 2>/dev/null || echo "(disable dilewati)"
 echo "-- hapus file --"
 rm -f "$UNIT" && echo "hapus: $UNIT"
 rm -f "$POLICY" && echo "hapus: $POLICY"
+# Rule tanpa-prompt + backup-nya: polkit hanya membaca *.rules, jadi
+# .bak-<timestamp> memang tidak aktif, tetapi uninstall bersih menghapus
+# keduanya agar privilege tanpa password tidak tertinggal dalam bentuk
+# apa pun (F20).
+if [ -f "$RULE" ]; then
+  rm -f "$RULE"
+  echo "hapus: $RULE (otorisasi tanpa prompt dicabut)"
+fi
+for bak in "$RULE".bak-*; do
+  [ -e "$bak" ] || continue
+  rm -f "$bak"
+  echo "hapus: $bak"
+done
 if [ -d "$LIBDIR" ]; then
   rm -rf "$LIBDIR"
   echo "hapus: $LIBDIR"

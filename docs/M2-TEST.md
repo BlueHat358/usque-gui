@@ -53,12 +53,17 @@ sebagai konfirmasi jalur yang sama.
 2. **Install helper + GUI + core dari artifact dev.**
 
    Fungsi: memasang binary ke `/usr/lib/usque-gui/`, unit systemd
-   `usque-helper`, dan policy polkit; helper aktif sebagai daemon root
+   `usque-helper`, policy polkit, dan rule polkit tanpa-prompt (F20)
+   untuk user penginstall; helper aktif sebagai daemon root
    yang menunggu perintah. Install sendiri **tidak** mengubah route/DNS.
    Risiko: helper root kelak mengubah route/DNS saat TUN dinyalakan —
-   itulah yang diuji kit ini dengan snapshot+rollback siap.
+   itulah yang diuji kit ini dengan snapshot+rollback siap. Rule F20
+   berarti proses apa pun sebagai user tersebut di sesi lokal aktif
+   bisa start/stop TUN tanpa password (helper tetap memvalidasi peer
+   UID); pakai `--prompt-polkit` bila prompt per aksi lebih diinginkan.
    Backup: file lama di-backup `.bak-<timestamp>` otomatis.
-   Cara kembali: `sudo bash scripts/uninstall-helper-dev.sh`.
+   Cara kembali: `sudo bash scripts/uninstall-helper-dev.sh`
+   (menghapus juga rule F20 + backup-nya).
 
    ```bash
    # ekstrak artifact dev ke ./dist (berisi usque-gui, usque-helper, usque-core-dev)
@@ -78,9 +83,11 @@ sebagai konfirmasi jalur yang sama.
    persis `0600` dan milik user pemanggil — skrip tes memeriksa ini di
    prasyarat (`chmod 600 ~/.config/usque-gui/config.json` bila perlu).
 
-   Catatan polkit: start/stop TUN melewati otorisasi polkit
-   `auth_admin_keep`, jadi prompt autentikasi admin mungkin muncul sekali
-   saat `start_tun` pertama; setujui untuk melanjutkan tes.
+   Catatan polkit: sejak F20, install default memasang rule khusus
+   user penginstall sehingga start/stop TUN **tanpa prompt password**
+   lagi (password hanya sekali saat install). Prompt hanya muncul
+   bila install memakai `--prompt-polkit` atau rule dihapus; pada
+   mode prompt, setujui prompt autentikasi admin untuk melanjutkan tes.
 
 4. **Cek awal read-only:**
 
