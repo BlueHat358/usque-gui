@@ -1222,7 +1222,19 @@ impl UsqueApp {
                                     w.connect_port,
                                     if w.sni.is_empty() { "default" } else { &w.sni }
                                 ));
-                                self.settings.winner = Some(w);
+                                if self.wizard_active {
+                                    // Winner hanya berlaku di bawah Auto;
+                                    // di wizard terapkan sekalian supaya
+                                    // Tes berikutnya memakai kombinasi
+                                    // yang lulus ini.
+                                    self.settings.apply_diagnosis_winner(w);
+                                    self.push_log(
+                                        "wizard: kombinasi diagnosa diterapkan (transport Otomatis). Tekan Tes koneksi lagi."
+                                            .into(),
+                                    );
+                                } else {
+                                    self.settings.winner = Some(w);
+                                }
                                 save_settings(&self.settings);
                             }
                             None => {
@@ -2258,9 +2270,45 @@ impl UsqueApp {
                     egui::Color32::from_rgb(200, 60, 60),
                     format!("Tes gagal di tahap {}: {}", stage.label_id(), detail),
                 );
-                ui.label("Periksa SNI/transport di langkah Pengaturan, atau coba lagi.");
+                ui.label(
+                    "Bila internetmu memakai kuota aplikasi, SNI bug harus diisi di langkah Pengaturan. \
+                     Diagnosa otomatis mencoba kombinasi transport/port untuk SNI itu dan menerapkan yang lulus.",
+                );
             }
             _ => {}
+        }
+        let test_failed = matches!(self.state, usque_logic::State::Error { .. });
+        let diag_running = self.diag_rx.is_some();
+        if test_failed || diag_running {
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    !diag_running && self.registered(),
+                    egui::Button::new("Diagnosa otomatis"),
+                )
+                .clicked()
+            {
+                self.start_diagnosis();
+            }
+            if diag_running {
+                ui.label("Diagnosa berjalan…");
+            }
+            if test_failed || diag_running {
+                for line in self
+                    .log
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .rev()
+                {
+                    ui.monospace(*line);
+                }
+            }
+            if self.settings.winner.is_some() && self.settings.transport == Transport::Auto {
+                ui.strong("Kombinasi lulus ditemukan dan diterapkan. Tekan Tes koneksi lagi.");
+            }
         }
         ui.horizontal(|ui| {
             let busy = matches!(

@@ -181,6 +181,15 @@ impl Settings {
         }
         &self.endpoint_v4
     }
+
+    /// Terapkan winner hasil diagnosa di wizard: winner hanya berlaku
+    /// di bawah Auto, jadi transport ikut dialihkan ke Auto agar user
+    /// dari-nol tidak perlu tahu aturan itu. Di UI utama winner cukup
+    /// disimpan dan user memilih Auto sendiri.
+    pub fn apply_diagnosis_winner(&mut self, w: Winner) {
+        self.winner = Some(w);
+        self.transport = Transport::Auto;
+    }
 }
 
 pub fn is_hostname_like(s: &str) -> bool {
@@ -252,6 +261,25 @@ mod tests {
         s.transport = Transport::Quic;
         assert_eq!(s.effective_transport(), Transport::Quic);
         assert_eq!(s.effective_sni(), "");
+    }
+
+    #[test]
+    fn apply_diagnosis_winner_switches_to_auto() {
+        // Bawaan dari-nol Http2: winner diagnosa harus langsung
+        // berlaku sesudah diterapkan di wizard, tanpa user memilih
+        // Auto manual.
+        let mut s = Settings::default();
+        assert_eq!(s.transport, Transport::Http2);
+        s.apply_diagnosis_winner(Winner {
+            transport: Transport::Http2,
+            connect_port: 8443,
+            endpoint: "162.159.198.2".into(),
+            sni: "io.ruangguru.com".into(),
+        });
+        assert_eq!(s.transport, Transport::Auto);
+        assert_eq!(s.effective_transport(), Transport::Http2);
+        assert_eq!(s.effective_connect_port(), 8443);
+        assert_eq!(s.effective_sni(), "io.ruangguru.com");
     }
 
     #[test]
