@@ -41,6 +41,8 @@ pub enum Event {
         since_unix: u64,
     },
     CoreError(String),
+    /// Proses core benar-benar keluar (bukan error transien tunnel).
+    CoreDied(String),
     /// Error dari helper TUN; detail membawa stage helper (mis.
     /// "[conflict] …") bila ada. Kegagalan cleanup saat disconnect
     /// tetap lewat CleanupErr, bukan event ini.
@@ -101,8 +103,18 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
                 mode: *mode,
                 since_unix: *since_unix,
             }),
-            Event::CoreError(detail) => Ok(State::Error {
+            // Error tunnel saat Connecting bersifat transien: core
+            // me-retry sendiri (mis. pinning x509 sesaat lalu
+            // Connected). Tetap Connecting; kegagalan final datang
+            // dari CoreDied (proses keluar) atau TraceFailed
+            // (verifikasi kehabisan retry).
+            Event::CoreError(_) => Ok(State::Connecting { mode: *mode }),
+            Event::CoreDied(detail) => Ok(State::Error {
                 stage: Stage::Connect,
+                detail: detail.clone(),
+            }),
+            Event::TraceFailed(detail) => Ok(State::Error {
+                stage: Stage::Trace,
                 detail: detail.clone(),
             }),
             Event::HelperError(detail) => Ok(State::Error {
@@ -119,6 +131,10 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
                 detail: detail.clone(),
             }),
             Event::CoreError(detail) => Ok(State::Error {
+                stage: Stage::Connect,
+                detail: detail.clone(),
+            }),
+            Event::CoreDied(detail) => Ok(State::Error {
                 stage: Stage::Connect,
                 detail: detail.clone(),
             }),
@@ -192,6 +208,44 @@ impl Stage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_error_during_connecting_is_transient_then_connected() {
+        // Bukti lapangan: core error x509 sesaat lalu Connected
+        // (retry internal core). State harus tetap Connecting lalu
+        // menerima CoreConnected, bukan Error yang menolaknya.
+        let s = transition(&State::Disconnected, &Event::Connect(Mode::Proxy)).unwrap();
+        let s = transition(&s, &Event::CoreError("x509 pinning".into())).unwrap();
+        assert_eq!(s, State::Connecting { mode: Mode::Proxy });
+        let s = transition(&s, &Event::CoreConnected { since_unix: 7 }).unwrap();
+        assert_eq!(
+            s,
+            State::Connected {
+                mode: Mode::Proxy,
+                since_unix: 7
+            }
+        );
+        // Proses core keluar saat Connecting = gagal final.
+        let s = transition(&State::Disconnected, &Event::Connect(Mode::Tun)).unwrap();
+        let s = transition(&s, &Event::CoreDied("core berhenti".into())).unwrap();
+        assert!(matches!(
+            s,
+            State::Error {
+                stage: Stage::Connect,
+                ..
+            }
+        ));
+        // Verifikasi trace kehabisan retry saat Connecting = Error.
+        let s = transition(&State::Disconnected, &Event::Connect(Mode::Proxy)).unwrap();
+        let s = transition(&s, &Event::TraceFailed("warp=off".into())).unwrap();
+        assert!(matches!(
+            s,
+            State::Error {
+                stage: Stage::Trace,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn happy_path_proxy() {

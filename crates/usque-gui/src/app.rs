@@ -13,9 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
 use usque_logic::tray::{
-    backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_tray_quit, on_window_close,
-    quit_may_proceed, restore_plan, BackendDecision, DisconnectAction, QuitAction, WindowBackend,
-    WindowCloseAction,
+    backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_window_close, quit_may_proceed,
+    restore_plan, BackendDecision, DisconnectAction, WindowBackend, WindowCloseAction,
 };
 use usque_logic::{
     parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
@@ -70,6 +69,7 @@ pub struct UsqueApp {
     quit_pending: bool,
     quit_started: Option<Instant>,
     x11_window: Option<u32>,
+    x11_focused: bool,
     // true hanya saat keluar proses memang dikehendaki (Keluar tray
     // sesudah cleanup, atau X tanpa tray).
     allow_close: bool,
@@ -163,6 +163,7 @@ impl UsqueApp {
             quit_pending: false,
             quit_started: None,
             x11_window: None,
+            x11_focused: false,
             allow_close: false,
             window_hidden: false,
             backend,
@@ -323,6 +324,20 @@ impl UsqueApp {
     }
 
     fn connect(&mut self) {
+        // Sisa sesi sebelumnya (core masih jalan sesudah Error) wajib
+        // dibersihkan dulu, kalau tidak connect berikutnya menabrak
+        // proses lama ("proses berjalan sebelumnya").
+        if self.core.is_some() || self.tun_session_active() {
+            self.push_log("membersihkan sisa sesi sebelumnya sebelum connect…".into());
+            self.disconnect();
+            if self.state != usque_logic::State::Disconnected {
+                self.notice = Some(
+                    "Sesi sebelumnya sedang dibersihkan. Tunggu sampai Terputus, lalu Hubungkan lagi."
+                        .into(),
+                );
+                return;
+            }
+        }
         if let Err(e) = self.settings.validate() {
             self.notice = Some(format!("Settings tidak valid: {e}"));
             return;
@@ -582,17 +597,23 @@ impl UsqueApp {
                     TrayCmd::Quit => {
                         self.quit_started = Some(Instant::now());
                         self.push_log("tray: Stop & Keluar".into());
-                        match on_tray_quit(&self.state) {
-                            QuitAction::QuitNow => {
-                                self.log_quit_elapsed("langsung (sudah terputus)");
-                                self.allow_close = true;
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                            QuitAction::DisconnectThenQuit => {
-                                self.quit_pending = true;
-                                if self.state != usque_logic::State::Disconnecting {
-                                    self.disconnect();
-                                }
+                        // Keluar langsung hanya bila benar-benar bersih:
+                        // state terputus DAN tidak ada core/TUN hidup.
+                        // State Error dengan core masih jalan (mis.
+                        // sesudah error transien) wajib disconnect dulu,
+                        // kalau tidak core/TUN yatim tertinggal dan GUI
+                        // berikutnya mengadopsinya seolah tiba-tiba aktif.
+                        let clean = matches!(self.state, usque_logic::State::Disconnected)
+                            && self.core.is_none()
+                            && !self.tun_session_active();
+                        if clean {
+                            self.log_quit_elapsed("langsung (sudah terputus)");
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            self.quit_pending = true;
+                            if self.state != usque_logic::State::Disconnecting {
+                                self.disconnect();
                             }
                         }
                     }
@@ -779,7 +800,7 @@ impl UsqueApp {
                             usque_logic::State::Connecting { .. }
                                 | usque_logic::State::Connected { .. }
                         ) {
-                            self.apply(Event::CoreError("core berhenti".into()));
+                            self.apply(Event::CoreDied("core berhenti".into()));
                             self.sync_system_proxy();
                         }
                     }
@@ -893,7 +914,7 @@ impl UsqueApp {
                 )
             {
                 self.core = None;
-                self.apply(Event::CoreError("core berhenti tak terduga".into()));
+                self.apply(Event::CoreDied("core berhenti tak terduga".into()));
                 self.sync_system_proxy();
             }
         }
@@ -904,6 +925,15 @@ impl UsqueApp {
         // helper diproses tanpa menunggu interaksi pengguna.
         if self.tun_tx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        // Fokus X11 sekali di awal: tanpa fokus, klik pertama pada
+        // X hanya memfokuskan jendela XWayland di KWin dan klik
+        // kedua baru menutup (gejala "harus 2x klik pertama kali").
+        if self.backend == WindowBackend::X11 && !self.x11_focused {
+            if let Ok(win) = crate::x11_hide::show(self.x11_window) {
+                self.x11_window = Some(win);
+                self.x11_focused = true;
+            }
         }
         // Selama jendela tersembunyi di tray, event loop winit bisa
         // tidur lama dan perintah tray (Buka/Putuskan/Stop & Keluar)
@@ -1513,7 +1543,8 @@ impl UsqueApp {
                     | usque_logic::State::Connected { .. }
                     | usque_logic::State::Disconnecting
                     | usque_logic::State::CleanupFailed { .. }
-            );
+            ) || self.core.is_some()
+                || self.tun_session_active();
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!session_active, |ui| {
                     ui.radio_value(&mut self.mode, Mode::Proxy, "Proxy");
