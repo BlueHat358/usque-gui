@@ -10,7 +10,7 @@ use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
 use usque_logic::tray::{
     backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_tray_quit, on_window_close,
@@ -68,6 +68,7 @@ pub struct UsqueApp {
     tray: Option<TrayHandle>,
     // Menu tray Keluar menunggu cleanup bersih sebelum proses keluar.
     quit_pending: bool,
+    quit_started: Option<Instant>,
     // true hanya saat keluar proses memang dikehendaki (Keluar tray
     // sesudah cleanup, atau X tanpa tray).
     allow_close: bool,
@@ -159,6 +160,7 @@ impl UsqueApp {
             notice: None,
             tray: None,
             quit_pending: false,
+            quit_started: None,
             allow_close: false,
             window_hidden: false,
             backend,
@@ -214,6 +216,17 @@ impl UsqueApp {
         self.log.push(redact_secrets(&line));
         if self.log.len() > 500 {
             self.log.drain(..100);
+        }
+    }
+
+    /// Catat durasi dari klik Stop & Keluar sampai perintah Close
+    /// dikirim, agar kelambatan exit bisa diukur dari log.
+    fn log_quit_elapsed(&mut self, how: &str) {
+        if let Some(started) = self.quit_started.take() {
+            let ms = started.elapsed().as_millis();
+            self.push_log(format!(
+                "keluar {how}: Close dikirim {ms} ms sesudah klik tray"
+            ));
         }
     }
 
@@ -520,9 +533,11 @@ impl UsqueApp {
                         }
                     }
                     TrayCmd::Quit => {
-                        self.push_log("tray: Keluar".into());
+                        self.quit_started = Some(Instant::now());
+                        self.push_log("tray: Stop & Keluar".into());
                         match on_tray_quit(&self.state) {
                             QuitAction::QuitNow => {
+                                self.log_quit_elapsed("langsung (sudah terputus)");
                                 self.allow_close = true;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -541,6 +556,7 @@ impl UsqueApp {
         if self.quit_pending {
             if quit_may_proceed(&self.state) {
                 self.quit_pending = false;
+                self.log_quit_elapsed("sesudah cleanup bersih");
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
@@ -835,6 +851,13 @@ impl UsqueApp {
         // helper diproses tanpa menunggu interaksi pengguna.
         if self.tun_tx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        // Selama jendela tersembunyi di tray, event loop winit bisa
+        // tidur lama dan perintah tray (Buka/Putuskan/Stop & Keluar)
+        // terasa lambat diproses. Tick 100 ms menjaga tray responsif;
+        // frame tersembunyi tidak menggambar apa pun yang mahal.
+        if self.window_hidden {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
