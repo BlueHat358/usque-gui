@@ -556,6 +556,13 @@ impl UsqueApp {
             for cmd in cmds {
                 match cmd {
                     TrayCmd::Show => self.show_window(ctx),
+                    TrayCmd::ToggleShow => {
+                        if self.window_hidden {
+                            self.show_window(ctx);
+                        } else {
+                            self.hide_window(ctx);
+                        }
+                    }
                     TrayCmd::Connect => {
                         self.push_log("tray: Hubungkan".into());
                         self.connect();

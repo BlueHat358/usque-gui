@@ -22,6 +22,7 @@ use usque_logic::tray::TrayIconKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCmd {
     Show,
+    ToggleShow,
     Connect,
     Disconnect,
     Quit,
@@ -105,7 +106,9 @@ impl Tray for UsqueTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(TrayCmd::Show);
+        // Klik ikon tray = toggle tampil/sembunyi, seperti Throne:
+        // jendela tampil -> sembunyi, tersembunyi -> tampil lagi.
+        self.send(TrayCmd::ToggleShow);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
