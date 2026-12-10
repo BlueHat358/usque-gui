@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
 use usque_logic::tray::{
-    icon_kind, on_tray_disconnect, on_tray_quit, on_window_close, quit_may_proceed,
-    DisconnectAction, QuitAction, WindowCloseAction,
+    hide_plan, icon_kind, on_tray_disconnect, on_tray_quit, on_window_close, quit_may_proceed,
+    restore_plan, DisconnectAction, QuitAction, WindowCloseAction,
 };
 use usque_logic::{
     parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
@@ -70,6 +70,8 @@ pub struct UsqueApp {
     // true hanya saat keluar proses memang dikehendaki (Keluar tray
     // sesudah cleanup, atau X tanpa tray).
     allow_close: bool,
+    // Jendela sedang disembunyikan ke tray (minimize+hide).
+    window_hidden: bool,
     // field teks untuk settings numerik
     proxy_port_text: String,
     connect_port_text: String,
@@ -148,6 +150,7 @@ impl Default for UsqueApp {
             tray: None,
             quit_pending: false,
             allow_close: false,
+            window_hidden: false,
         };
         match spawn_tray() {
             Ok(t) => {
@@ -432,8 +435,39 @@ impl UsqueApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let plan = restore_plan();
+        if plan.set_visible_true {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        if plan.unminimize {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        if plan.focus {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.window_hidden {
+            self.push_log("jendela ditampilkan lagi dari tray".into());
+        }
+        self.window_hidden = false;
+    }
+
+    /// Sembunyikan jendela ke tray. Visible(false) saja no-op di
+    /// winit Wayland, jadi minimize selalu menyertainya (hide_plan).
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        let plan = hide_plan();
+        if plan.cancel_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if plan.minimize {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if plan.set_visible_false {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        self.window_hidden = true;
+        self.push_log(
+            "jendela disembunyikan ke tray (minimize+hide); TUN/proxy tetap jalan".into(),
+        );
     }
 
     /// Proses perintah tray + semantik X/Keluar (F19) tiap frame.
@@ -496,10 +530,7 @@ impl UsqueApp {
         // proses seperti biasa (daemon helper tetap persisten).
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             match on_window_close(self.tray_available()) {
-                WindowCloseAction::HideToTray => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                }
+                WindowCloseAction::HideToTray => self.hide_window(ctx),
                 WindowCloseAction::ExitProcess => {}
             }
         }
@@ -1314,6 +1345,9 @@ impl eframe::App for UsqueApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.startup_synced {
             self.startup_synced = true;
+            if let Some(tray) = &self.tray {
+                tray.set_wake_context(ctx.clone());
+            }
             self.begin_startup_sync();
             // Backup proxy sistem tertinggal dari sesi yang mati
             // sebelum restore wajib dipulihkan sekarang.
@@ -1838,5 +1872,29 @@ mod system_proxy_state_tests {
         ));
         assert!(!app.system_proxy.is_applied());
         assert!(!backup.exists());
+    }
+}
+
+#[cfg(test)]
+mod tray_window_tests {
+    use super::*;
+
+    #[test]
+    fn hide_show_toggle_window_hidden_and_log() {
+        let ctx = egui::Context::default();
+        let mut app = UsqueApp::default();
+        assert!(!app.window_hidden);
+        app.hide_window(&ctx);
+        assert!(app.window_hidden);
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.contains("disembunyikan ke tray (minimize+hide)")));
+        app.show_window(&ctx);
+        assert!(!app.window_hidden);
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.contains("ditampilkan lagi dari tray")));
     }
 }

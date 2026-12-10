@@ -10,8 +10,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use eframe::egui;
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, ToolTip, Tray};
@@ -30,11 +31,21 @@ struct UsqueTray {
     icon: TrayIconKind,
     title: String,
     available: Arc<AtomicBool>,
+    // Context egui untuk membangunkan event loop dari thread tray:
+    // saat jendela minimized/hidden, timer repaint bisa berhenti,
+    // tetapi request_repaint lintas thread tetap membangunkan GUI
+    // agar perintah tray diproses.
+    wake: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl UsqueTray {
     fn send(&self, cmd: TrayCmd) {
         let _ = self.cmd_tx.send(cmd);
+        if let Ok(guard) = self.wake.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
     }
 }
 
@@ -136,6 +147,7 @@ pub struct TrayHandle {
     handle: Handle<UsqueTray>,
     cmd_rx: Receiver<TrayCmd>,
     available: Arc<AtomicBool>,
+    wake: Arc<Mutex<Option<egui::Context>>>,
     last_icon: TrayIconKind,
     last_title: String,
 }
@@ -145,11 +157,13 @@ pub struct TrayHandle {
 pub fn spawn_tray() -> Result<TrayHandle, String> {
     let (cmd_tx, cmd_rx) = channel::<TrayCmd>();
     let available = Arc::new(AtomicBool::new(true));
+    let wake: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     let tray = UsqueTray {
         cmd_tx,
         icon: TrayIconKind::Disconnected,
         title: "Usque — Terputus".into(),
         available: Arc::clone(&available),
+        wake: Arc::clone(&wake),
     };
     let handle = tray
         .spawn()
@@ -158,6 +172,7 @@ pub fn spawn_tray() -> Result<TrayHandle, String> {
         handle,
         cmd_rx,
         available,
+        wake,
         last_icon: TrayIconKind::Disconnected,
         last_title: "Usque — Terputus".into(),
     })
@@ -170,6 +185,14 @@ impl TrayHandle {
 
     pub fn poll_cmd(&self) -> Option<TrayCmd> {
         self.cmd_rx.try_recv().ok()
+    }
+
+    /// Pasang Context egui agar callback tray bisa membangunkan event
+    /// loop GUI (dipanggil sekali dari frame pertama).
+    pub fn set_wake_context(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.wake.lock() {
+            *guard = Some(ctx);
+        }
     }
 
     /// Perbarui ikon + judul bila berubah (dipanggil tiap frame GUI).
