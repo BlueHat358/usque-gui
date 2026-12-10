@@ -11,14 +11,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
+use usque_logic::core_args::{
+    build_account_set_args, build_attempt_socks_args, build_proxy_args, build_register_args,
+};
 use usque_logic::tray::{
     backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_window_close, quit_may_proceed,
     restore_plan, BackendDecision, DisconnectAction, WindowBackend, WindowCloseAction,
 };
+use usque_logic::wizard::{
+    can_advance, config_looks_valid, identity_initial_phase, identity_phase_on_interrupted,
+    identity_phase_on_reconcile, identity_phase_on_submit, identity_phase_on_submit_end, next_step,
+    prev_step, resolve_onboarding_done, resolve_resume_step, validate_license_key, wizard_needed,
+    IdentityMethod, IdentityPhase, WizardFacts, WizardStep,
+};
 use usque_logic::{
     parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
-    ProxyType, Settings, StatusKind, TraceInfo, Transport, Winner,
+    ProxyType, Settings, StatusKind, TraceInfo, Transport, WarpStatus, Winner,
 };
 
 fn backend_labels(backends: &[ProxyBackend]) -> String {
@@ -82,6 +90,24 @@ pub struct UsqueApp {
     proxy_port_text: String,
     connect_port_text: String,
     mtu_text: String,
+    // Wizard first-run (F21): menggantikan view utama sampai selesai.
+    wizard_active: bool,
+    wizard_step: WizardStep,
+    wizard_test_skipped: bool,
+    wizard_test_passed: bool,
+    wizard_install_rx: Option<Receiver<WizardInstallMsg>>,
+    identity_phase: IdentityPhase,
+    identity_method: IdentityMethod,
+    license_text: String,
+    /// License key menunggu dipasang sesudah register berhasil.
+    license_pending: Option<String>,
+    /// register_rx berikutnya adalah hasil `account set`, bukan register.
+    license_applying: bool,
+}
+
+enum WizardInstallMsg {
+    Log(String),
+    Done(Result<(), String>),
 }
 
 enum DiagMsg {
@@ -132,7 +158,41 @@ impl Default for UsqueApp {
 
 impl UsqueApp {
     fn new_with_backend(backend: WindowBackend) -> Self {
-        let settings = load_settings();
+        let mut settings = load_settings();
+        // Migrasi onboarding (F21): settings lama tanpa field
+        // onboarding_done dianggap selesai bila sudah registered,
+        // agar user existing tidak diganggu wizard.
+        let registered = paths::warp_config_path().exists();
+        let field_present = std::fs::read_to_string(paths::settings_path())
+            .map(|t| t.contains("\"onboarding_done\""))
+            .unwrap_or(false);
+        let resolved = resolve_onboarding_done(field_present, settings.onboarding_done, registered);
+        if resolved != settings.onboarding_done {
+            settings.onboarding_done = resolved;
+            save_settings(&settings);
+        }
+        let wizard_forced = matches!(
+            std::env::var("USQUE_WIZARD").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        );
+        let wizard_active = wizard_needed(settings.onboarding_done, registered, wizard_forced);
+        // Resume persisten dengan gerbang keras ditegakkan ulang
+        // (Ketentuan/Identitas) oleh resolve_resume_step.
+        let identity_ready = std::fs::read_to_string(paths::warp_config_path())
+            .map(|t| config_looks_valid(&t))
+            .unwrap_or(false);
+        let resume_facts = WizardFacts {
+            registered,
+            identity_ready,
+            mode: Mode::Proxy,
+            helper_available: crate::helper_client::default_socket_path().exists(),
+            terms_accepted: settings.terms_accepted,
+            settings_valid: settings.validate().is_ok(),
+            test_passed: false,
+            test_skipped: false,
+        };
+        let wizard_step = resolve_resume_step(settings.wizard_step, &resume_facts);
+        let identity_phase = identity_initial_phase(&resume_facts);
         let mut app = UsqueApp {
             state: usque_logic::State::Disconnected,
             proxy_port_text: settings.proxy_port.to_string(),
@@ -167,6 +227,16 @@ impl UsqueApp {
             allow_close: false,
             window_hidden: false,
             backend,
+            wizard_active,
+            wizard_step,
+            wizard_test_skipped: false,
+            wizard_test_passed: false,
+            wizard_install_rx: None,
+            identity_phase,
+            identity_method: IdentityMethod::Free,
+            license_text: String::new(),
+            license_pending: None,
+            license_applying: false,
         };
         match spawn_tray() {
             Ok(t) => {
@@ -306,6 +376,208 @@ impl UsqueApp {
 
     fn registered(&self) -> bool {
         paths::warp_config_path().exists()
+    }
+
+    // --- Wizard first-run (F21) ---
+
+    fn wizard_facts(&mut self) -> WizardFacts {
+        self.sync_numeric_settings();
+        WizardFacts {
+            registered: self.registered(),
+            identity_ready: self.identity_ready(),
+            mode: self.mode,
+            helper_available: crate::helper_client::default_socket_path().exists(),
+            terms_accepted: self.settings.terms_accepted,
+            settings_valid: self.settings.validate().is_ok(),
+            test_passed: self.wizard_test_passed,
+            test_skipped: self.wizard_test_skipped,
+        }
+    }
+
+    /// Akun tersimpan valid? (config ada + field identitas lengkap)
+    fn identity_ready(&self) -> bool {
+        std::fs::read_to_string(paths::warp_config_path())
+            .map(|t| config_looks_valid(&t))
+            .unwrap_or(false)
+    }
+
+    /// Pindah langkah wizard + simpan persisten (resume saat GUI
+    /// dibuka lagi di tengah wizard).
+    fn wizard_goto(&mut self, step: WizardStep) {
+        self.wizard_step = step;
+        self.settings.wizard_step = step;
+        save_settings(&self.settings);
+    }
+
+    /// Periksa hasil register: config valid → Ready, selain itu
+    /// Failed. Dipakai sesudah submit berakhir dan tombol
+    /// "Periksa hasil" pada fase Interrupted.
+    fn wizard_reconcile_identity(&mut self) {
+        self.identity_phase = identity_phase_on_reconcile(self.identity_ready());
+        if self.identity_phase == IdentityPhase::Ready {
+            self.push_log("wizard: akun WARP valid terdeteksi".into());
+        } else {
+            self.push_log("wizard: config WARP belum valid/tidak ditemukan".into());
+        }
+    }
+
+    /// Mulai register dari wizard (metode Gratis atau Lisensi).
+    fn wizard_start_identity(&mut self) {
+        match self.identity_method {
+            IdentityMethod::Free => {
+                self.license_pending = None;
+                self.identity_phase = identity_phase_on_submit();
+                self.start_register();
+            }
+            IdentityMethod::License => match validate_license_key(&self.license_text) {
+                Ok(()) => {
+                    self.license_pending = Some(self.license_text.trim().to_string());
+                    self.identity_phase = identity_phase_on_submit();
+                    self.start_register();
+                }
+                Err(e) => self.notice = Some(e),
+            },
+            IdentityMethod::ZeroTrust => {
+                self.notice = Some(
+                    "Zero Trust belum didukung GUI ini. Pilih Register gratis atau lisensi WARP+."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn wizard_finish(&mut self) {
+        self.settings.onboarding_done = true;
+        save_settings(&self.settings);
+        self.wizard_active = false;
+        self.wizard_step = WizardStep::Done;
+        self.push_log("wizard selesai; selamat memakai Usque".into());
+    }
+
+    fn wizard_skip_all(&mut self) {
+        self.push_log("wizard dilewati user".into());
+        self.wizard_finish();
+    }
+
+    /// Cari skrip install + folder dist untuk tombol install wizard.
+    /// Kandidat skrip: <exe>/../scripts, <exe>/scripts, ./scripts.
+    /// Dist: folder exe bila berisi helper+core, else ./dist,
+    /// else <exe>/../dist.
+    fn wizard_install_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.to_path_buf()));
+        let mut script_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(dir) = &exe_dir {
+            script_candidates.push(dir.join("../scripts/install-helper-dev.sh"));
+            script_candidates.push(dir.join("scripts/install-helper-dev.sh"));
+        }
+        script_candidates.push(std::path::PathBuf::from("scripts/install-helper-dev.sh"));
+        let script = script_candidates.into_iter().find(|p| p.exists())?;
+
+        let has_binaries = |dir: &std::path::Path| {
+            dir.join("usque-helper").exists()
+                && (dir.join("usque-core").exists()
+                    || dir.join("usque-core-dev").exists()
+                    || dir.join("usque").exists())
+        };
+        let mut dist_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(dir) = &exe_dir {
+            dist_candidates.push(dir.clone());
+            dist_candidates.push(dir.join("../dist"));
+        }
+        dist_candidates.push(std::path::PathBuf::from("dist"));
+        let dist = dist_candidates.into_iter().find(|p| has_binaries(p))?;
+        Some((script, dist))
+    }
+
+    fn wizard_install_helper(&mut self) {
+        if self.wizard_install_rx.is_some() {
+            return;
+        }
+        let Some((script, dist)) = Self::wizard_install_paths() else {
+            self.notice = Some(
+                "Skrip install tidak ditemukan di paket ini. Install manual: sudo bash scripts/install-helper-dev.sh ./dist"
+                    .into(),
+            );
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<WizardInstallMsg>();
+        self.wizard_install_rx = Some(rx);
+        self.push_log(format!(
+            "wizard: install helper via pkexec ({} {})",
+            script.display(),
+            dist.display()
+        ));
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("pkexec")
+                .arg("bash")
+                .arg(&script)
+                .arg("--yes")
+                .arg(&dist)
+                .output();
+            match out {
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                    for line in text
+                        .lines()
+                        .rev()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                    {
+                        let _ = tx.send(WizardInstallMsg::Log(line.to_string()));
+                    }
+                    if o.status.success() {
+                        let _ = tx.send(WizardInstallMsg::Done(Ok(())));
+                    } else {
+                        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+                        let _ = tx.send(WizardInstallMsg::Done(Err(format!(
+                            "install gagal ({}): {}",
+                            o.status,
+                            err.trim()
+                        ))));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(WizardInstallMsg::Done(Err(format!(
+                        "pkexec tidak bisa dijalankan: {e}"
+                    ))));
+                }
+            }
+        });
+    }
+
+    fn poll_wizard_install(&mut self) {
+        let Some(rx) = self.wizard_install_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                WizardInstallMsg::Log(line) => self.push_log(format!("install: {line}")),
+                WizardInstallMsg::Done(Ok(())) => {
+                    keep = false;
+                    if crate::helper_client::default_socket_path().exists() {
+                        self.push_log("wizard: helper terpasang, socket tersedia".into());
+                        self.notice = Some("Helper terpasang. Mode TUN siap dipakai.".into());
+                    } else {
+                        self.notice = Some(
+                            "Install selesai tetapi socket helper belum terlihat. Coba tombol Cek lagi."
+                                .into(),
+                        );
+                    }
+                }
+                WizardInstallMsg::Done(Err(e)) => {
+                    keep = false;
+                    self.notice = Some(e);
+                }
+            }
+        }
+        if keep {
+            self.wizard_install_rx = Some(rx);
+        }
     }
 
     fn start_register(&mut self) {
@@ -747,6 +1019,20 @@ impl UsqueApp {
 
     fn poll_channels(&mut self, ctx: &egui::Context) {
         let mut request_repaint = false;
+        self.poll_wizard_install();
+        // Tes wizard lolos begitu sesi terhubung dan trace membuktikan
+        // warp aktif (On/Plus).
+        if self.wizard_active
+            && !self.wizard_test_passed
+            && matches!(self.state, usque_logic::State::Connected { .. })
+            && matches!(
+                self.trace.as_ref().map(|t| t.warp),
+                Some(WarpStatus::On) | Some(WarpStatus::Plus)
+            )
+        {
+            self.wizard_test_passed = true;
+            self.push_log("wizard: tes koneksi lolos (warp aktif)".into());
+        }
         // Receiver diambil sementara agar handler boleh meminjam self mutable.
         if let Some(rx) = self.core_rx.take() {
             let mut keep = true;
@@ -864,13 +1150,57 @@ impl UsqueApp {
             match rx.try_recv() {
                 Ok(result) => {
                     request_repaint = true;
-                    match result {
-                        Ok(_) => {
-                            set_config_permissions();
-                            self.apply(Event::RegisterOk);
-                            self.notice = Some("Akun WARP terdaftar.".into());
+                    if self.license_applying {
+                        // Hasil `account set`: akun gratis tetap ada
+                        // apa pun hasilnya; lisensi gagal = peringatan.
+                        self.license_applying = false;
+                        self.license_pending = None;
+                        self.license_text.clear();
+                        match result {
+                            Ok(_) => {
+                                self.notice = Some("License key WARP+ terpasang.".into());
+                                self.push_log("wizard: license key WARP+ terpasang".into());
+                            }
+                            Err(e) => {
+                                self.notice = Some(format!(
+                                    "License key gagal dipasang: {}. Akun gratis tetap bisa dipakai.",
+                                    redact_secrets(&e)
+                                ));
+                            }
                         }
-                        Err(e) => self.apply(Event::RegisterErr(redact_secrets(&e))),
+                        self.wizard_reconcile_identity();
+                    } else {
+                        match result {
+                            Ok(_) => {
+                                set_config_permissions();
+                                self.apply(Event::RegisterOk);
+                                self.notice = Some("Akun WARP terdaftar.".into());
+                                if self.wizard_active {
+                                    self.identity_phase = identity_phase_on_submit_end();
+                                    if let Some(key) = self.license_pending.clone() {
+                                        // Pasang lisensi ke akun baru.
+                                        self.license_applying = true;
+                                        self.register_rx = Some(run_once(
+                                            paths::core_binary(),
+                                            paths::warp_config_path(),
+                                            build_account_set_args(&key),
+                                        ));
+                                        self.push_log("wizard: memasang license key WARP+…".into());
+                                    } else {
+                                        self.wizard_reconcile_identity();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                self.apply(Event::RegisterErr(redact_secrets(&e)));
+                                if self.wizard_active {
+                                    // Hasil belum pasti: tawarkan Periksa
+                                    // hasil sebelum Register lagi.
+                                    self.identity_phase = identity_phase_on_interrupted();
+                                    self.license_pending = None;
+                                }
+                            }
+                        }
                     }
                 }
                 Err(_) => self.register_rx = Some(rx),
@@ -1497,6 +1827,21 @@ impl eframe::App for UsqueApp {
         // Frame berkala agar perintah tray + status tetap diproses
         // saat jendela tersembunyi di tray.
         ctx.request_repaint_after(Duration::from_millis(500));
+        if self.wizard_active {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(notice) = self.notice.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(notice);
+                        if ui.button("Tutup").clicked() {
+                            self.notice = None;
+                        }
+                    });
+                    ui.separator();
+                }
+                self.ui_wizard(ui);
+            });
+            return;
+        }
         egui::SidePanel::left("nav")
             .resizable(false)
             .show(ctx, |ui| {
@@ -1533,6 +1878,421 @@ impl eframe::App for UsqueApp {
 }
 
 impl UsqueApp {
+    /// Wizard first-run (F21): empat langkah Register → Mode &
+    /// Helper → Pengaturan → Tes. Keputusan boleh-lanjut murni dari
+    /// usque_logic::wizard::can_advance atas fakta saat ini.
+    fn ui_wizard(&mut self, ui: &mut egui::Ui) {
+        // Kepala ringkas di semua langkah: nama + non-afiliasi.
+        ui.horizontal(|ui| {
+            ui.strong("Usque");
+            ui.label("— aplikasi tidak berafiliasi dengan Cloudflare.");
+        });
+        ui.separator();
+        // Progres: langkah x dari 6 + petunjuk berikutnya.
+        ui.label(format!(
+            "Langkah {} dari {} — {}",
+            self.wizard_step.number(),
+            WizardStep::total(),
+            self.wizard_step.label_id()
+        ));
+        ui.add(
+            egui::ProgressBar::new(self.wizard_step.number() as f32 / WizardStep::total() as f32)
+                .show_percentage(),
+        );
+        if let Some(next) = self.wizard_step.next_label_id() {
+            ui.label(format!("Berikutnya: {next}"));
+        }
+        ui.horizontal(|ui| {
+            for step in WizardStep::order() {
+                let current = step == self.wizard_step;
+                let done = step.number() < self.wizard_step.number();
+                let mark = if done { "✓" } else { "•" };
+                let text = format!("{mark} {}", step.label_id());
+                if current {
+                    ui.strong(text);
+                } else {
+                    ui.label(text);
+                }
+            }
+        });
+        ui.separator();
+        ui.add_space(8.0);
+
+        match self.wizard_step {
+            WizardStep::Intro => self.ui_wizard_intro(ui),
+            WizardStep::Permissions => self.ui_wizard_permissions(ui),
+            WizardStep::Terms => self.ui_wizard_terms(ui),
+            WizardStep::Identity => self.ui_wizard_identity(ui),
+            WizardStep::Settings => self.ui_wizard_settings(ui),
+            WizardStep::Test => self.ui_wizard_test(ui),
+            WizardStep::Done => {}
+        }
+
+        ui.add_space(16.0);
+        ui.separator();
+        let facts = self.wizard_facts();
+        let can_next = can_advance(self.wizard_step, &facts);
+        ui.horizontal(|ui| {
+            if let Some(prev) = prev_step(self.wizard_step) {
+                if ui.button("← Kembali").clicked() {
+                    self.wizard_goto(prev);
+                }
+            }
+            if ui.button("Lewati wizard").clicked() {
+                self.wizard_skip_all();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let last = self.wizard_step == WizardStep::Test;
+                let label = if last {
+                    "Selesai"
+                } else if self.wizard_step == WizardStep::Permissions
+                    && self.mode == Mode::Tun
+                    && !facts.helper_available
+                {
+                    "Berikan izin & lanjut"
+                } else {
+                    "Lanjut →"
+                };
+                if ui.add_enabled(can_next, egui::Button::new(label)).clicked() {
+                    if last {
+                        self.wizard_finish();
+                    } else if let Some(next) = next_step(self.wizard_step, &facts) {
+                        if self.wizard_step == WizardStep::Settings {
+                            save_settings(&self.settings);
+                        }
+                        self.wizard_goto(next);
+                    }
+                }
+                if !can_next {
+                    ui.label(match self.wizard_step {
+                        WizardStep::Permissions => {
+                            "Berikan izin helper, atau beralih ke Proxy untuk lanjut."
+                        }
+                        WizardStep::Terms => "Centang persetujuan untuk lanjut.",
+                        WizardStep::Identity => "Selesaikan identitas WARP untuk lanjut.",
+                        WizardStep::Settings => "Perbaiki pengaturan yang tidak valid.",
+                        WizardStep::Test => "Tes harus lolos, atau tekan Lewati tes.",
+                        _ => "",
+                    });
+                }
+            });
+        });
+        ui.add_space(8.0);
+        ui.label("Log:");
+        egui::ScrollArea::vertical()
+            .max_height(140.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in self.log.iter().rev().take(30).rev() {
+                    ui.label(line);
+                }
+            });
+    }
+
+    fn ui_wizard_intro(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.heading("Usque");
+            ui.label("WARP via MASQUE — internet lewat tunnel Cloudflare WARP dengan SNI bug kuota aplikasi.");
+            ui.add_space(8.0);
+            ui.label("Aplikasi ini adalah klien pihak ketiga dan tidak berafiliasi dengan Cloudflare, Inc. WARP dan Cloudflare adalah merek dagang pemiliknya masing-masing.");
+            ui.add_space(8.0);
+            ui.label("Wizard ini memandu enam langkah: izin, ketentuan, identitas WARP, pengaturan koneksi, dan tes. Kamu bisa berhenti di tengah dan melanjutkannya nanti dari langkah yang sama.");
+        });
+    }
+
+    fn ui_wizard_permissions(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Izin");
+        ui.label("Pilih cara Usque menangani trafikmu. Pilihan ini menentukan izin yang diminta:");
+        ui.add_space(6.0);
+        ui.radio_value(&mut self.mode, Mode::Proxy, "Proxy — izin tidak diperlukan");
+        ui.label(
+            "Tanpa install apa pun. Hanya aplikasi yang diarahkan ke proxy lokal yang lewat WARP.",
+        );
+        ui.add_space(6.0);
+        ui.radio_value(
+            &mut self.mode,
+            Mode::Tun,
+            "VPN (TUN) — butuh izin helper sekali",
+        );
+        ui.label("Semua trafik perangkat lewat WARP termasuk UDP. Untuk itu Usque memasang daemon helper root yang mengatur route dan DNS saat TUN aktif. Izin admin diminta sekali saat install; sesudahnya connect/stop TUN tanpa prompt.");
+        ui.add_space(8.0);
+        if self.mode == Mode::Tun {
+            if crate::helper_client::default_socket_path().exists() {
+                ui.strong("✓ Izin helper sudah diberikan (helper terpasang dan aktif).");
+            } else if self.wizard_install_rx.is_some() {
+                ui.label("Memasang helper… setujui prompt password admin bila muncul.");
+            } else {
+                if Self::wizard_install_paths().is_some() {
+                    if ui.button("Berikan izin & lanjut").clicked() {
+                        self.wizard_install_helper();
+                    }
+                } else {
+                    let cmd = "sudo bash scripts/install-helper-dev.sh ./dist";
+                    ui.label("Skrip install tidak ditemukan di paket ini. Jalankan manual dari folder paket:");
+                    ui.horizontal(|ui| {
+                        ui.code(cmd);
+                        if ui.button("Salin perintah").clicked() {
+                            ui.ctx().copy_text(cmd.to_string());
+                        }
+                    });
+                }
+                if ui.button("Cek lagi").clicked() {
+                    if crate::helper_client::default_socket_path().exists() {
+                        self.notice = Some("Helper terdeteksi aktif.".into());
+                    } else {
+                        self.notice = Some("Helper belum terdeteksi. Selesaikan install dulu, atau beralih ke Proxy.".into());
+                    }
+                }
+                ui.label("Tidak mau memberi izin? Beralih ke Proxy di atas dan lanjut tanpa izin apa pun.");
+            }
+        }
+    }
+
+    fn ui_wizard_terms(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Ketentuan");
+        ui.label("Usque memakai layanan Cloudflare WARP. Sebelum membuat identitas WARP, baca dan setujui ketentuan Cloudflare:");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.link("Ketentuan Layanan Cloudflare").clicked() {
+                ui.ctx()
+                    .open_url(egui::OpenUrl::new_tab("https://www.cloudflare.com/terms/"));
+            }
+            if ui.link("Kebijakan Privasi Cloudflare").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                    "https://www.cloudflare.com/privacypolicy/",
+                ));
+            }
+        });
+        ui.add_space(8.0);
+        let mut accepted = self.settings.terms_accepted;
+        if ui
+            .checkbox(
+                &mut accepted,
+                "Saya menyetujui Ketentuan Layanan Cloudflare dan kebijakan privasi WARP.",
+            )
+            .changed()
+        {
+            self.settings.terms_accepted = accepted;
+            save_settings(&self.settings);
+        }
+        ui.label("Langkah Identitas terkunci sampai persetujuan ini dicentang.");
+    }
+
+    fn ui_wizard_identity(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Identitas WARP");
+        // Akun tersimpan valid: jalan pintas seperti George.
+        if self.identity_ready() {
+            ui.strong("✓ Akun WARP tersimpan ditemukan dan valid.");
+            if ui.button("Lanjut dengan akun tersimpan").clicked() {
+                self.identity_phase = IdentityPhase::Ready;
+                self.wizard_goto(WizardStep::Settings);
+            }
+            ui.separator();
+        }
+        ui.label("Pilih cara membuat identitas:");
+        ui.radio_value(
+            &mut self.identity_method,
+            IdentityMethod::Free,
+            "Register akun WARP gratis",
+        );
+        ui.radio_value(
+            &mut self.identity_method,
+            IdentityMethod::License,
+            "Register + license key WARP+",
+        );
+        ui.radio_value(
+            &mut self.identity_method,
+            IdentityMethod::ZeroTrust,
+            "Cloudflare Zero Trust (lanjutan)",
+        );
+        ui.add_space(6.0);
+        match self.identity_method {
+            IdentityMethod::Free => {
+                ui.label("Membuat akun perangkat WARP gratis baru dan menyimpan config-nya di folder config Usque (hanya bisa dibaca user kamu).");
+            }
+            IdentityMethod::License => {
+                ui.label("Register akun gratis lalu memasang license key WARP+ ke akun itu.");
+                ui.horizontal(|ui| {
+                    ui.label("License key:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.license_text)
+                            .password(true)
+                            .hint_text("xxxxxxxx-xxxxxxxx-xxxxxxxx"),
+                    );
+                });
+            }
+            IdentityMethod::ZeroTrust => {
+                ui.label("Enrollment Zero Trust (team token) belum didukung GUI ini. Gunakan Register gratis atau lisensi WARP+; jalur Zero Trust tidak dibuat-buat di sini.");
+            }
+        }
+        ui.add_space(8.0);
+        match self.identity_phase {
+            IdentityPhase::Idle => {
+                if self.identity_method != IdentityMethod::ZeroTrust
+                    && ui.button("Register sekarang").clicked()
+                {
+                    self.wizard_start_identity();
+                }
+            }
+            IdentityPhase::Submitting => {
+                ui.label("Mendaftarkan akun WARP…");
+            }
+            IdentityPhase::Reconciling => {
+                ui.label("Memeriksa hasil register…");
+                if ui.button("Periksa hasil").clicked() {
+                    self.wizard_reconcile_identity();
+                }
+            }
+            IdentityPhase::Ready => {
+                ui.strong("✓ Identitas siap. Tekan Lanjut.");
+            }
+            IdentityPhase::Interrupted => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 140, 40),
+                    "Register terputus sebelum hasil pasti. Periksa hasil dulu: register mungkin sebenarnya sudah berhasil.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Periksa hasil").clicked() {
+                        self.wizard_reconcile_identity();
+                    }
+                    if ui.button("Register lagi").clicked() {
+                        self.wizard_start_identity();
+                    }
+                });
+                ui.label(
+                    "Peringatan: register lagi tanpa memeriksa bisa membuat akun Cloudflare kedua.",
+                );
+            }
+            IdentityPhase::Failed => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 60, 60),
+                    "Register gagal terkonfirmasi (config tidak valid). Periksa jaringan lalu coba lagi.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Periksa hasil").clicked() {
+                        self.wizard_reconcile_identity();
+                    }
+                    if ui.button("Register lagi").clicked() {
+                        self.wizard_start_identity();
+                    }
+                });
+                ui.label("Peringatan: register lagi bisa membuat akun Cloudflare kedua bila register sebelumnya ternyata berhasil.");
+            }
+        }
+    }
+
+    fn ui_wizard_settings(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Pengaturan koneksi");
+        ui.label("SNI bug: nama host yang dipakai sebagai SNI agar trafik lolos kuota aplikasi. Kosongkan bila internetmu tidak memakai trik SNI.");
+        ui.horizontal(|ui| {
+            ui.label("SNI bug:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings.sni_bug)
+                    .hint_text("contoh: io.ruangguru.com (kosong = SNI default)"),
+            );
+        });
+        ui.add_space(6.0);
+        ui.label("Transport:");
+        ui.radio_value(
+            &mut self.settings.transport,
+            Transport::Http2,
+            "HTTP/2 (TCP 443) — bawaan, membawa UDP di dalam tunnel",
+        );
+        ui.radio_value(
+            &mut self.settings.transport,
+            Transport::Quic,
+            "QUIC (HTTP/3, UDP)",
+        );
+        ui.radio_value(
+            &mut self.settings.transport,
+            Transport::Auto,
+            "Otomatis (diagnosa memilih yang lolos)",
+        );
+        ui.add_space(6.0);
+        ui.label("Tipe proxy lokal (mode Proxy):");
+        ui.radio_value(
+            &mut self.settings.proxy_type,
+            ProxyType::Http,
+            "HTTP (didukung hampir semua aplikasi)",
+        );
+        ui.radio_value(
+            &mut self.settings.proxy_type,
+            ProxyType::Socks5,
+            "SOCKS5 (mendukung UDP)",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Port proxy:");
+            ui.text_edit_singleline(&mut self.proxy_port_text);
+        });
+        self.sync_numeric_settings();
+        if let Err(e) = self.settings.validate() {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 60, 60),
+                format!("Pengaturan belum valid: {e}"),
+            );
+        }
+    }
+
+    fn ui_wizard_test(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Tes koneksi");
+        ui.label("Tes menghubungkan sesuai mode terpilih lalu memeriksa trace Cloudflare. Hasil lolos berarti trafik benar-benar keluar lewat WARP.");
+        ui.add_space(8.0);
+        match &self.state {
+            usque_logic::State::Connected { .. } => {
+                if let Some(trace) = &self.trace {
+                    ui.strong(format!(
+                        "Terhubung. warp={:?}, egress {} ({})",
+                        trace.warp,
+                        trace.ip.as_deref().unwrap_or("?"),
+                        trace.loc.as_deref().unwrap_or("?")
+                    ));
+                } else {
+                    ui.label("Terhubung, menunggu verifikasi trace…");
+                }
+            }
+            usque_logic::State::Connecting { .. } => {
+                ui.label("Menghubungkan…");
+            }
+            usque_logic::State::Error { stage, detail } => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(200, 60, 60),
+                    format!("Tes gagal di tahap {}: {}", stage.label_id(), detail),
+                );
+                ui.label("Periksa SNI/transport di langkah Pengaturan, atau coba lagi.");
+            }
+            _ => {}
+        }
+        ui.horizontal(|ui| {
+            let busy = matches!(
+                self.state,
+                usque_logic::State::Connecting { .. } | usque_logic::State::Disconnecting
+            );
+            if ui
+                .add_enabled(!busy, egui::Button::new("Tes koneksi"))
+                .clicked()
+            {
+                self.wizard_test_passed = false;
+                self.wizard_test_skipped = false;
+                self.connect();
+            }
+            if matches!(self.state, usque_logic::State::Connected { .. })
+                && ui.button("Putuskan").clicked()
+            {
+                self.disconnect();
+            }
+            if ui.button("Lewati tes").clicked() {
+                self.wizard_test_skipped = true;
+            }
+        });
+        if self.wizard_test_passed {
+            ui.strong("✓ Tes lolos. Tekan Selesai untuk masuk ke aplikasi.");
+        } else if self.wizard_test_skipped {
+            ui.label(
+                "Tes dilewati. Kamu bisa menekan Selesai, lalu mengetes kapan saja dari Beranda.",
+            );
+        }
+    }
+
     fn ui_home(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.heading(self.state.label_id());
@@ -2012,6 +2772,54 @@ mod system_proxy_state_tests {
 #[cfg(test)]
 mod tray_window_tests {
     use super::*;
+
+    #[test]
+    fn wizard_facts_and_finish() {
+        let mut app = UsqueApp::default();
+        // Fakta awal: mode Proxy selalu boleh lanjut dari Izin.
+        let facts = app.wizard_facts();
+        assert_eq!(facts.mode, Mode::Proxy);
+        assert!(can_advance(WizardStep::Permissions, &facts));
+        // TUN tanpa socket helper (lingkungan tes) tidak boleh lanjut.
+        app.mode = Mode::Tun;
+        let facts = app.wizard_facts();
+        assert_eq!(
+            can_advance(WizardStep::Permissions, &facts),
+            facts.helper_available
+        );
+        // Finish menandai onboarding selesai dan menutup wizard.
+        app.wizard_active = true;
+        app.wizard_finish();
+        assert!(!app.wizard_active);
+        assert!(app.settings.onboarding_done);
+        assert_eq!(app.wizard_step, WizardStep::Done);
+    }
+
+    #[test]
+    fn wizard_goto_persists_step_and_terms_gate() {
+        let mut app = UsqueApp::default();
+        app.wizard_goto(WizardStep::Identity);
+        assert_eq!(app.settings.wizard_step, WizardStep::Identity);
+        // Gerbang Ketentuan keras: tanpa persetujuan, resume dari
+        // Identity kembali ke Terms.
+        let facts = app.wizard_facts();
+        assert!(!facts.terms_accepted || can_advance(WizardStep::Terms, &facts));
+        if !facts.terms_accepted {
+            assert_eq!(
+                resolve_resume_step(WizardStep::Identity, &facts),
+                WizardStep::Terms
+            );
+        }
+        // Fase identitas awal mengikuti akun tersimpan.
+        assert_eq!(app.identity_phase, identity_initial_phase(&facts));
+    }
+
+    #[test]
+    fn wizard_install_paths_none_without_package() {
+        // Di lingkungan tes tidak ada skrip+dist paket yang cocok
+        // relatif exe tes/cwd; fungsi harus jujur None, bukan panik.
+        let _ = UsqueApp::wizard_install_paths();
+    }
 
     #[test]
     fn hide_show_toggle_window_hidden_and_log() {

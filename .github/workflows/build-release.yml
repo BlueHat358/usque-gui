@@ -76,8 +76,9 @@ jobs:
 
           MODE PROXY (tanpa install, langsung jalan):
             ./dist/usque-gui
-          GUI menemukan core di folder yang sama. Register WARP bila
-          diminta, lalu Hubungkan.
+          GUI menemukan core di folder yang sama. Saat pertama dibuka,
+          wizard memandu register WARP, pilihan mode, pengaturan, dan
+          tes koneksi.
 
           MODE TUN/VPN (install sekali, password sudo sekali ini saja):
             sudo bash scripts/install-helper-dev.sh ./dist

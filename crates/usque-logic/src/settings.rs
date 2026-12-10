@@ -79,6 +79,16 @@ pub struct Settings {
     /// F18: arahkan proxy sistem ke SOCKS lokal saat Proxy terhubung.
     #[serde(default)]
     pub system_proxy: bool,
+    /// F21: wizard first-run selesai. Default false; settings lama
+    /// tanpa field ini dimigrasi di GUI (registered = selesai).
+    #[serde(default)]
+    pub onboarding_done: bool,
+    /// F21: langkah wizard terakhir (resume persisten).
+    #[serde(default)]
+    pub wizard_step: crate::wizard::WizardStep,
+    /// F21: persetujuan Ketentuan Layanan Cloudflare diterima.
+    #[serde(default)]
+    pub terms_accepted: bool,
     pub winner: Option<Winner>,
 }
 
@@ -96,6 +106,9 @@ impl Default for Settings {
             dns_v4: "1.1.1.1".to_string(),
             dns_v6: "2606:4700:4700::1111".to_string(),
             system_proxy: false,
+            onboarding_done: false,
+            wizard_step: crate::wizard::WizardStep::Intro,
+            terms_accepted: false,
             winner: None,
         }
     }

@@ -92,6 +92,17 @@ pub fn build_register_args() -> Vec<String> {
     vec!["register".to_string()]
 }
 
+/// Pasang license key WARP+ ke akun yang sudah registered
+/// (`account set <key>`; core menolak bila config belum ada).
+/// Key adalah rahasia: pemanggil wajib me-redact log-nya.
+pub fn build_account_set_args(license_key: &str) -> Vec<String> {
+    vec![
+        "account".to_string(),
+        "set".to_string(),
+        license_key.trim().to_string(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

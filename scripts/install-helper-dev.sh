@@ -58,6 +58,11 @@ if [ "$PROMPT_POLKIT" != "1" ]; then
   if [ -z "$RULE_USER" ]; then
     RULE_USER="${SUDO_USER:-}"
   fi
+  # Jalur pkexec (wizard GUI): SUDO_USER kosong, pkexec mengisi
+  # PKEXEC_UID = uid user pemanggil.
+  if [ -z "$RULE_USER" ] && [ -n "${PKEXEC_UID:-}" ]; then
+    RULE_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"
+  fi
   if [ -z "$RULE_USER" ]; then
     echo "STOP: tidak bisa menentukan user pemilik rule polkit."
     echo "Jalankan lewat sudo dari user desktopmu, atau beri --user <username>,"
