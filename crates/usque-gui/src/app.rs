@@ -972,9 +972,11 @@ fn tun_worker(params: StartTunParams, tx: Sender<TunMsg>, stop: Arc<AtomicBool>)
 }
 
 /// Helper menjawab starting: poll status sampai connected/error.
+/// Batas 120 detik: start asinkron helper mencakup prompt polkit yang
+/// dijawab manusia + handshake MASQUE di jaringan lambat.
 fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) -> bool {
     let mut failures = 0u32;
-    for _ in 0..40 {
+    for _ in 0..120 {
         if wait_or_stop(stop, Duration::from_secs(1)) {
             let _ = client.stop_tun();
             return false;
@@ -1024,7 +1026,7 @@ fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicB
     let _ = client.stop_tun();
     let _ = tx.send(TunMsg::Failed {
         stage: "helper".into(),
-        detail: "helper tidak mencapai status connected dalam 40 detik; TUN dibatalkan".into(),
+        detail: "helper tidak mencapai status connected dalam 120 detik; TUN dibatalkan".into(),
     });
     false
 }

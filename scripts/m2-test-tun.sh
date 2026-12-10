@@ -76,7 +76,12 @@ echo "log: $LOG"
 # baris JSON. helper_cmd mencetak semua baris balasan; kode keluar:
 # 0 = ada balasan ok/connected, 2 = balasan penolakan (ok:false), 1 = gagal transport.
 helper_cmd() {
-  python3 - "$SOCKET" "$@" <<'PY'
+  # Klien socket: kirim satu JSON, cetak balasan helper mentah, keluar
+  # 0 (ok:true) / 2 (ok:false) / 1 (transport gagal atau deadline habis).
+  # Socket timeout TIDAK menghentikan loop: helper start asinkron bisa
+  # sunyi lama (prompt polkit + handshake); yang menentukan hanya
+  # deadline keseluruhan (argumen timeout).
+  python3 - "$SOCKET" "$@" <<'PYEOF'
 import json, socket, sys, time
 
 sock_path = sys.argv[1]
@@ -93,16 +98,15 @@ except Exception as e:
 s.sendall((json.dumps(payload) + "\n").encode())
 
 buf = b""
-verdict = 1
-start = time.time()
-while time.time() - start < timeout:
+deadline = time.time() + timeout
+while time.time() < deadline:
     try:
         chunk = s.recv(65536)
     except socket.timeout:
-        break
+        continue
     except Exception as e:
         print(f"GAGAL baca socket helper: {e}")
-        break
+        sys.exit(1)
     if not chunk:
         break
     buf += chunk
@@ -112,24 +116,22 @@ while time.time() - start < timeout:
         if not text:
             continue
         print("helper:", text)
+        sys.stdout.flush()
         try:
             obj = json.loads(text)
         except Exception:
             continue
-        if obj.get("ok") is False:
-            verdict = 2
-        state = str(obj.get("state", "")).lower()
-        if obj.get("ok") is True or state in ("connected", "disconnected", "idle"):
-            if verdict != 2:
-                verdict = 0
-        if verdict in (0, 2) and (obj.get("ok") is not None or state in ("connected", "error")):
+        if obj.get("ok") is True:
             s.close()
-            sys.exit(verdict)
+            sys.exit(0)
+        if obj.get("ok") is False:
+            s.close()
+            sys.exit(2)
+print(f"GAGAL: tidak ada balasan helper dalam {timeout:.0f} detik")
 s.close()
-sys.exit(verdict)
-PY
+sys.exit(1)
+PYEOF
 }
-
 STARTED=0
 cleanup_trap() {
   if [ "$STARTED" = "1" ]; then
@@ -238,33 +240,54 @@ print(json.dumps({
 }))" "$TRANSPORT" "$SNI" "$ENDPOINT" "$PORT" "$CORE" "$CONFIG" "$DNS_V4" "$DNS_V6")"
 echo "-- kirim start_tun: $START_JSON"
 echo "(prompt polkit auth_admin_keep mungkin muncul; setujui untuk melanjutkan)"
+# start_tun asinkron: balasan segera {state:"starting"}; hasil akhir
+# dibaca lewat polling status. STARTED tetap 1 sesudah terkirim agar
+# trap cleanup mengirim stop_tun bila start gagal di tengah jalan.
 STARTED=1
-if helper_cmd "$START_JSON" 60; then
-  echo "start_tun diterima helper"
+if helper_cmd "$START_JSON" 30; then
+  echo "start_tun diterima helper (starting); polling status sampai connected/error"
 else
   rc=$?
   hasil GAGAL "start_tun ditolak/gagal (kode $rc) — lihat balasan helper di atas"
-  STARTED=0
   echo "HASIL M2 Tes 1: GAGAL di start_tun. Log: $LOG"
   exit 1
 fi
 
-# Tunggu connected via status (maks 30 detik).
-echo "-- tunggu connected --"
+# Polling status sampai connected/error (maks 180 detik: prompt polkit
+# manusia + handshake MASQUE di jaringan lambat).
+echo "-- tunggu connected (polling status, maks 180 detik) --"
 CONNECTED=0
-for _ in $(seq 1 30); do
-  OUT="$(helper_cmd '{"cmd":"status"}' 5 2>/dev/null)" || true
-  echo "$OUT" | tail -1
-  if echo "$OUT" | grep -qiE '"state"[[:space:]]*:[[:space:]]*"connected"|"connected"[[:space:]]*:[[:space:]]*true|"tun_active"[[:space:]]*:[[:space:]]*true'; then
+LAST_STAGE=""
+for _ in $(seq 1 180); do
+  OUT="$(helper_cmd '{"cmd":"status"}' 10 2>/dev/null)" || true
+  LINE="$(echo "$OUT" | tail -1)"
+  STAGE="$(echo "$LINE" | grep -oE '"stage"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1)"
+  if [ "$STAGE" != "$LAST_STAGE" ]; then
+    echo "$LINE"
+    LAST_STAGE="$STAGE"
+  fi
+  if echo "$LINE" | grep -qE '"state"[[:space:]]*:[[:space:]]*"connected"'; then
     CONNECTED=1; break
   fi
-  if ip link show "$IFACE" >/dev/null 2>&1 && ip route show default 2>/dev/null | grep -q "dev $IFACE"; then
-    CONNECTED=1; break
+  if echo "$LINE" | grep -qE '"state"[[:space:]]*:[[:space:]]*"(error|cleanup_failed)"'; then
+    hasil GAGAL "start gagal menurut status helper: $LINE"
+    echo "HASIL M2 Tes 1: GAGAL di start_tun. Log: $LOG"
+    exit 1
   fi
   sleep 1
 done
-[ "$CONNECTED" = "1" ] && hasil LULUS "helper melaporkan connected / default route via $IFACE" \
-  || hasil GAGAL "tidak connected dalam 30 detik"
+if [ "$CONNECTED" = "1" ]; then
+  hasil LULUS "helper melaporkan connected"
+else
+  hasil GAGAL "tidak connected dalam 180 detik"
+  echo "HASIL M2 Tes 1: GAGAL di start_tun. Log: $LOG"
+  exit 1
+fi
+if ip route show default 2>/dev/null | grep -q "dev $IFACE"; then
+  hasil LULUS "default route via $IFACE"
+else
+  hasil GAGAL "status connected tetapi default route tidak via $IFACE"
+fi
 sleep 2
 
 # --- verifikasi di dalam tunnel ---------------------------------------------

@@ -5,7 +5,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use usque_helper::{bind_socket, serve, Daemon, Response};
 
@@ -45,13 +44,12 @@ fn socket_status_start_stop_dry_run() {
     std::fs::write(&config, "{}").unwrap();
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let daemon = Arc::new(Mutex::new(Daemon::dry_run(journal.clone(), vec![])));
+    let daemon = Daemon::dry_run(journal.clone(), vec![]);
     let listener = bind_socket(&socket).unwrap();
     // Socket harus 0666 (otorisasi di peer-cred+polkit).
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o666);
-    let d = Arc::clone(&daemon);
-    std::thread::spawn(move || serve(listener, d));
+    std::thread::spawn(move || serve(listener, daemon));
 
     let mut stream = UnixStream::connect(&socket).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -65,15 +63,25 @@ fn socket_status_start_stop_dry_run() {
         core.display(),
         config.display()
     );
+    // start_tun asinkron: balasan segera starting, hasil akhir via status.
     let resp = send(&mut stream, &mut reader, &start);
     assert!(resp.ok, "{resp:?}");
-    assert_eq!(resp.state, "connected");
-    assert_eq!(resp.stage, "apply");
-    assert!(journal.exists());
+    assert_eq!(resp.state, "starting");
+    assert_eq!(resp.stage, "start");
 
-    let resp = send(&mut stream, &mut reader, r#"{"cmd":"status"}"#);
-    assert!(resp.ok);
-    assert_eq!(resp.state, "connected");
+    let mut connected = false;
+    for _ in 0..200 {
+        let resp = send(&mut stream, &mut reader, r#"{"cmd":"status"}"#);
+        if resp.state == "connected" {
+            assert!(resp.ok, "{resp:?}");
+            connected = true;
+            break;
+        }
+        assert_eq!(resp.state, "starting", "{resp:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(connected, "status tidak pernah connected");
+    assert!(journal.exists());
 
     // Request rusak → error validasi, koneksi tetap hidup.
     let resp = send(&mut stream, &mut reader, r#"{"cmd":"tidak_ada"}"#);

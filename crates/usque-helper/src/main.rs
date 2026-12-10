@@ -13,7 +13,6 @@
 //! polkit per request, bukan izin file socket (lihat lib::bind_socket).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use usque_helper::{
     bind_socket, serve, AccessControl, Daemon, Engine, EngineConfig, SystemCoreSpawner,
@@ -94,7 +93,7 @@ fn main() {
         }
     };
 
-    let mut daemon = if args.dry_run {
+    let daemon = if args.dry_run {
         eprintln!("[usque-helper] mode dry-run: perintah sistem hanya dicatat");
         Daemon::dry_run(args.journal.clone(), args.allow_uids.clone())
     } else {
@@ -112,7 +111,7 @@ fn main() {
     };
 
     // Recovery dari journal SEBELUM menerima koneksi apa pun.
-    let recovery = daemon.engine.recover();
+    let recovery = daemon.recover();
     eprintln!("[usque-helper] {recovery}");
 
     let listener = match bind_socket(&args.socket) {
@@ -127,5 +126,5 @@ fn main() {
         args.socket.display(),
         args.journal.display()
     );
-    serve(listener, Arc::new(Mutex::new(daemon)));
+    serve(listener, daemon);
 }

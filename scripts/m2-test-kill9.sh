@@ -56,7 +56,12 @@ echo "parameter: transport=$TRANSPORT sni=${SNI:-<default>} endpoint=$ENDPOINT p
 echo "log: $LOG"
 
 helper_cmd() {
-  python3 - "$SOCKET" "$@" <<'PY'
+  # Klien socket: kirim satu JSON, cetak balasan helper mentah, keluar
+  # 0 (ok:true) / 2 (ok:false) / 1 (transport gagal atau deadline habis).
+  # Socket timeout TIDAK menghentikan loop: helper start asinkron bisa
+  # sunyi lama (prompt polkit + handshake); yang menentukan hanya
+  # deadline keseluruhan (argumen timeout).
+  python3 - "$SOCKET" "$@" <<'PYEOF'
 import json, socket, sys, time
 
 sock_path = sys.argv[1]
@@ -73,16 +78,15 @@ except Exception as e:
 s.sendall((json.dumps(payload) + "\n").encode())
 
 buf = b""
-verdict = 1
-start = time.time()
-while time.time() - start < timeout:
+deadline = time.time() + timeout
+while time.time() < deadline:
     try:
         chunk = s.recv(65536)
     except socket.timeout:
-        break
+        continue
     except Exception as e:
         print(f"GAGAL baca socket helper: {e}")
-        break
+        sys.exit(1)
     if not chunk:
         break
     buf += chunk
@@ -92,24 +96,22 @@ while time.time() - start < timeout:
         if not text:
             continue
         print("helper:", text)
+        sys.stdout.flush()
         try:
             obj = json.loads(text)
         except Exception:
             continue
-        if obj.get("ok") is False:
-            verdict = 2
-        state = str(obj.get("state", "")).lower()
-        if obj.get("ok") is True or state in ("connected", "disconnected", "idle"):
-            if verdict != 2:
-                verdict = 0
-        if verdict in (0, 2) and (obj.get("ok") is not None or state in ("connected", "error")):
+        if obj.get("ok") is True:
             s.close()
-            sys.exit(verdict)
+            sys.exit(0)
+        if obj.get("ok") is False:
+            s.close()
+            sys.exit(2)
+print(f"GAGAL: tidak ada balasan helper dalam {timeout:.0f} detik")
 s.close()
-sys.exit(verdict)
-PY
+sys.exit(1)
+PYEOF
 }
-
 STARTED=0
 cleanup_trap() {
   if [ "$STARTED" = "1" ]; then
@@ -148,17 +150,35 @@ print(json.dumps({
   'connect_port':int(sys.argv[4]),'endpoint':sys.argv[3],'dns':dns,
 }))" "$TRANSPORT" "$SNI" "$ENDPOINT" "$PORT" "$CORE" "$CONFIG" "$DNS_V4" "$DNS_V6")"
   echo "-- start_tun: $json"
+  # start_tun asinkron: STARTED tetap 1 sesudah terkirim (trap cleanup
+  # mengirim stop_tun bila start gagal); hasil akhir via polling status.
   STARTED=1
-  helper_cmd "$json" 60 || { STARTED=0; return 1; }
-  local i
-  for i in $(seq 1 30); do
-    if ip route show default 2>/dev/null | grep -q "dev $IFACE"; then
-      echo "TUN aktif (default route via $IFACE)"
-      return 0
+  helper_cmd "$json" 30 || return 1
+  local i out line last_stage=""
+  for i in $(seq 1 180); do
+    out="$(helper_cmd '{"cmd":"status"}' 10 2>/dev/null)" || true
+    line="$(echo "$out" | tail -1)"
+    local stage
+    stage="$(echo "$line" | grep -oE '"stage"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1)"
+    if [ "$stage" != "$last_stage" ]; then
+      echo "$line"
+      last_stage="$stage"
+    fi
+    if echo "$line" | grep -qE '"state"[[:space:]]*:[[:space:]]*"connected"'; then
+      if ip route show default 2>/dev/null | grep -q "dev $IFACE"; then
+        echo "TUN aktif (status connected, default route via $IFACE)"
+        return 0
+      fi
+      echo "status connected tetapi default route tidak via $IFACE"
+      return 1
+    fi
+    if echo "$line" | grep -qE '"state"[[:space:]]*:[[:space:]]*"(error|cleanup_failed)"'; then
+      echo "start gagal menurut status helper: $line"
+      return 1
     fi
     sleep 1
   done
-  echo "default route via $IFACE tidak muncul dalam 30 detik"
+  echo "tidak connected dalam 180 detik"
   return 1
 }
 
@@ -234,7 +254,7 @@ if start_tun; then
   sleep 2
 else
   hasil GAGAL "Tahap A start_tun"
-  STARTED=0
+  # STARTED tetap 1: trap cleanup mengirim stop_tun saat skrip keluar.
 fi
 
 # --- Tahap B: kill -9 helper + restart ---------------------------------------
@@ -273,7 +293,7 @@ if start_tun; then
   helper_cmd '{"cmd":"stop_tun"}' 15 >/dev/null 2>&1 || true
 else
   hasil GAGAL "Tahap B start_tun"
-  STARTED=0
+  # STARTED tetap 1: trap cleanup mengirim stop_tun saat skrip keluar.
 fi
 
 echo ""

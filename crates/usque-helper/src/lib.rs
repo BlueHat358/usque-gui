@@ -1132,15 +1132,27 @@ impl EngineConfig {
     }
 }
 
+/// Snapshot status yang dibaca tanpa mengunci engine: start berjalan di
+/// thread sendiri (polkit + handshake bisa puluhan detik), sedangkan
+/// request `status` harus tetap dijawab seketika dengan stage terkini.
+#[derive(Debug, Clone)]
+pub struct StatusSnapshot {
+    pub state: State,
+    pub stage: String,
+    pub message: String,
+}
+
 pub struct Engine {
     runner: Box<dyn Runner>,
     spawner: Box<dyn CoreSpawner>,
     journal_path: PathBuf,
     config: EngineConfig,
     state: State,
+    stage: String,
     core: Option<Box<dyn CoreHandle>>,
     journal: Option<Journal>,
     last_message: String,
+    shared: Arc<Mutex<StatusSnapshot>>,
     pub log: Vec<String>,
 }
 
@@ -1157,15 +1169,51 @@ impl Engine {
             journal_path,
             config,
             state: State::Disconnected,
+            stage: "disconnected".into(),
             core: None,
             journal: None,
             last_message: "helper siap".into(),
+            shared: Arc::new(Mutex::new(StatusSnapshot {
+                state: State::Disconnected,
+                stage: "disconnected".into(),
+                message: "helper siap".into(),
+            })),
             log: Vec::new(),
         }
     }
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+
+    /// Handle snapshot bersama untuk pembaca status (Daemon).
+    pub fn shared_status(&self) -> Arc<Mutex<StatusSnapshot>> {
+        Arc::clone(&self.shared)
+    }
+
+    /// Salin state/stage/message terkini ke snapshot bersama (lock singkat).
+    fn publish(&self) {
+        let mut snap = self.shared.lock().unwrap();
+        snap.state = self.state.clone();
+        snap.stage = self.stage.clone();
+        snap.message = self.last_message.clone();
+    }
+
+    /// Perbarui stage + pesan progres dan publikasikan ke snapshot.
+    fn set_progress(&mut self, stage: &str, message: impl Into<String>) {
+        self.stage = stage.to_string();
+        self.last_message = message.into();
+        self.publish();
+    }
+
+    /// Tandai Error dari luar urutan start (mis. polkit menolak di thread
+    /// start sebelum engine.start dipanggil): tidak ada yang perlu
+    /// dibersihkan karena belum ada perubahan apa pun.
+    pub fn set_error(&mut self, stage: &str, message: String) {
+        self.state = State::Error {
+            stage: stage.to_string(),
+        };
+        self.set_progress(stage, message);
     }
 
     pub fn status_response(&self) -> Response {
@@ -1175,7 +1223,7 @@ impl Engine {
                 State::Error { .. } | State::CleanupFailed { .. }
             ),
             &self.state,
-            self.state.stage(),
+            &self.stage,
             self.last_message.clone(),
         )
     }
@@ -1187,14 +1235,14 @@ impl Engine {
             self.state = State::Error {
                 stage: stage.to_string(),
             };
-            self.last_message = message.clone();
+            self.set_progress(stage, message.clone());
             Response::new(false, &self.state, stage, message)
         } else {
             self.state = State::CleanupFailed {
                 stage: stage.to_string(),
             };
             let msg = format!("{message} (cleanup juga gagal; journal dipertahankan)");
-            self.last_message = msg.clone();
+            self.set_progress(stage, msg.clone());
             Response::new(false, &self.state, stage, msg)
         }
     }
@@ -1222,6 +1270,7 @@ impl Engine {
             }
         }
         self.state = State::Starting;
+        self.set_progress("konflik", "memeriksa konflik TUN…");
 
         // (a) Deteksi konflik generik.
         if self.runner.run("ip", &["link", "show", IFACE]).is_ok() {
@@ -1260,6 +1309,7 @@ impl Engine {
         }
 
         // (b) Snapshot.
+        self.set_progress("snapshot", "mengambil snapshot route/DNS…");
         let snapshot = match take_snapshot(&mut *self.runner, &endpoint_str) {
             Ok(s) => s,
             Err(e) => return self.fail("snapshot", format!("gagal snapshot: {e}")),
@@ -1272,6 +1322,7 @@ impl Engine {
         }
 
         // (c) Journal atomik SEBELUM perubahan apa pun.
+        self.set_progress("journal", "menulis journal pemulihan…");
         let dns_strings: Vec<String> = req.dns.iter().map(|d| d.to_string()).collect();
         let journal = Journal {
             endpoint: endpoint_str.clone(),
@@ -1290,6 +1341,7 @@ impl Engine {
         self.journal = Some(journal);
 
         // (d) Spawn core, tunggu iface + event connected.
+        self.set_progress("spawn", "menunggu core connected…");
         let args = build_core_args(req);
         let mut core = match self.spawner.spawn(&req.core_path, &args) {
             Ok(c) => c,
@@ -1342,6 +1394,7 @@ impl Engine {
         }
 
         // (e) Apply.
+        self.set_progress("apply", "memasang route/DNS…");
         let plan = plan_apply(self.journal.as_ref().unwrap(), &dns_strings);
         for (program, args) in &plan {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1358,6 +1411,7 @@ impl Engine {
         }
 
         // (f) Verifikasi default route benar-benar lewat TUN.
+        self.set_progress("verifikasi", "memverifikasi route lewat TUN…");
         match self.runner.run("ip", &["route", "get", "1.1.1.1"]) {
             Ok(out) if out.contains(&format!("dev {IFACE}")) => {}
             Ok(out) => {
@@ -1370,7 +1424,7 @@ impl Engine {
         }
 
         self.state = State::Connected;
-        self.last_message = format!("TUN {IFACE} aktif lewat {}", req.endpoint);
+        self.set_progress("apply", format!("TUN {IFACE} aktif lewat {}", req.endpoint));
         Response::new(true, &self.state, "apply", self.last_message.clone())
     }
 
@@ -1379,7 +1433,7 @@ impl Engine {
         self.state = State::Error {
             stage: "konflik".to_string(),
         };
-        self.last_message = message.clone();
+        self.set_progress("konflik", message.clone());
         Response::new(false, &self.state, "konflik", message)
     }
 
@@ -1399,16 +1453,19 @@ impl Engine {
             _ => {}
         }
         self.state = State::Stopping;
+        self.set_progress("cleanup", "membersihkan route/DNS…");
         if self.cleanup_internal() {
             self.state = State::Disconnected;
-            self.last_message = "TUN dimatikan, route/DNS dipulihkan".into();
+            self.set_progress("disconnected", "TUN dimatikan, route/DNS dipulihkan");
             Response::new(true, &self.state, "cleanup", self.last_message.clone())
         } else {
             self.state = State::CleanupFailed {
                 stage: "cleanup".to_string(),
             };
-            self.last_message =
-                "cleanup gagal: route dev usque0 masih ada; journal dipertahankan".into();
+            self.set_progress(
+                "cleanup",
+                "cleanup gagal: route dev usque0 masih ada; journal dipertahankan",
+            );
             Response::new(false, &self.state, "cleanup", self.last_message.clone())
         }
     }
@@ -1488,14 +1545,19 @@ impl Engine {
                     self.state = State::Error {
                         stage: "core_mati".to_string(),
                     };
-                    self.last_message =
-                        format!("core mati saat connected ({desc}); cleanup selesai");
+                    self.set_progress(
+                        "core_mati",
+                        format!("core mati saat connected ({desc}); cleanup selesai"),
+                    );
                 } else {
                     self.state = State::CleanupFailed {
                         stage: "core_mati".to_string(),
                     };
-                    self.last_message = format!(
-                        "core mati saat connected ({desc}); cleanup gagal, journal dipertahankan"
+                    self.set_progress(
+                        "core_mati",
+                        format!(
+                            "core mati saat connected ({desc}); cleanup gagal, journal dipertahankan"
+                        ),
                     );
                 }
                 self.log.push(self.last_message.clone());
@@ -1519,6 +1581,8 @@ impl Engine {
                 self.state = State::CleanupFailed {
                     stage: "recovery".to_string(),
                 };
+                self.stage = "recovery".into();
+                self.publish();
                 let msg = format!("recovery: gagal membaca journal: {e}");
                 self.log.push(msg.clone());
                 return msg;
@@ -1532,7 +1596,7 @@ impl Engine {
                     self.state = State::Disconnected;
                     let msg =
                         "recovery: journal ditemukan, cleanup selesai, journal dihapus".to_string();
-                    self.last_message = msg.clone();
+                    self.set_progress("disconnected", msg.clone());
                     self.log.push(msg.clone());
                     msg
                 } else {
@@ -1541,7 +1605,7 @@ impl Engine {
                     };
                     let msg =
                         "recovery: cleanup dari journal gagal; journal dipertahankan".to_string();
-                    self.last_message = msg.clone();
+                    self.set_progress("recovery", msg.clone());
                     self.log.push(msg.clone());
                     msg
                 }
@@ -1550,6 +1614,8 @@ impl Engine {
                 self.state = State::CleanupFailed {
                     stage: "recovery".to_string(),
                 };
+                self.stage = "recovery".into();
+                self.publish();
                 let msg =
                     format!("recovery: journal rusak ({e}); file dipertahankan untuk diagnosis");
                 self.last_message = msg.clone();
@@ -1564,18 +1630,34 @@ impl Engine {
 // Daemon: gabungan engine + akses + polkit, handler per request
 // ---------------------------------------------------------------------------
 
+/// Daemon: handle-handle Arc agar `status` tidak pernah menunggu start.
+///
+/// `start_tun` asinkron (perbaikan bukti lapangan Tes 1, 10 Desember
+/// 2026): handler memvalidasi, menandai state Starting, lalu thread
+/// start menjalankan polkit → konflik → snapshot → journal → spawn →
+/// apply → verifikasi. Balasan start_tun segera
+/// `{ok:true,state:"starting",stage:"start"}`; hasil akhir dibaca lewat
+/// polling `status` (snapshot bersama, lock singkat per tahap).
+/// `stop_tun` saat Starting menunggu thread start selesai (join) lalu
+/// cleanup normal — tidak pernah balapan dengan apply.
+#[derive(Clone)]
 pub struct Daemon {
-    pub engine: Engine,
-    pub access: AccessControl,
-    pub polkit: Box<dyn PolkitChecker>,
+    pub engine: Arc<Mutex<Engine>>,
+    pub access: Arc<Mutex<AccessControl>>,
+    pub polkit: Arc<Mutex<Box<dyn PolkitChecker>>>,
+    shared: Arc<Mutex<StatusSnapshot>>,
+    start_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl Daemon {
     pub fn new(engine: Engine, access: AccessControl, polkit: Box<dyn PolkitChecker>) -> Daemon {
+        let shared = engine.shared_status();
         Daemon {
-            engine,
-            access,
-            polkit,
+            engine: Arc::new(Mutex::new(engine)),
+            access: Arc::new(Mutex::new(access)),
+            polkit: Arc::new(Mutex::new(polkit)),
+            shared,
+            start_thread: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1595,11 +1677,42 @@ impl Daemon {
         )
     }
 
-    pub fn handle(&mut self, cmd: HelperCommand, uid: u32, pid: u32) -> Response {
+    /// Recovery journal sebelum menerima koneksi (dipakai main).
+    pub fn recover(&self) -> String {
+        self.engine.lock().unwrap().recover()
+    }
+
+    fn snapshot(&self) -> StatusSnapshot {
+        self.shared.lock().unwrap().clone()
+    }
+
+    fn snapshot_response(&self, ok: bool, stage: &str, message: String) -> Response {
+        let snap = self.snapshot();
+        Response::new(ok, &snap.state, stage, message)
+    }
+
+    fn status_ok_response(&self) -> Response {
+        let snap = self.snapshot();
+        let ok = !matches!(
+            snap.state,
+            State::Error { .. } | State::CleanupFailed { .. }
+        );
+        Response::new(ok, &snap.state, &snap.stage, snap.message)
+    }
+
+    /// Tunggu thread start selesai (dipakai stop_tun dan test).
+    pub fn wait_start_done(&self) {
+        let handle = self.start_thread.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    pub fn handle(&self, cmd: HelperCommand, uid: u32, pid: u32) -> Response {
         match cmd {
-            HelperCommand::Status => match self.access.check_status(uid) {
-                Ok(()) => self.engine.status_response(),
-                Err(e) => Response::new(false, self.engine.state(), "otorisasi", e),
+            HelperCommand::Status => match self.access.lock().unwrap().check_status(uid) {
+                Ok(()) => self.status_ok_response(),
+                Err(e) => self.snapshot_response(false, "otorisasi", e),
             },
             HelperCommand::StartTun {
                 core_path,
@@ -1610,8 +1723,8 @@ impl Daemon {
                 endpoint,
                 dns,
             } => {
-                if let Err(e) = self.access.check_start_stop(uid) {
-                    return Response::new(false, self.engine.state(), "otorisasi", e);
+                if let Err(e) = self.access.lock().unwrap().check_start_stop(uid) {
+                    return self.snapshot_response(false, "otorisasi", e);
                 }
                 let req = match validate_start(
                     &StartParams {
@@ -1627,39 +1740,90 @@ impl Daemon {
                 ) {
                     Ok(r) => r,
                     Err(e) => {
-                        return Response::new(false, self.engine.state(), "validasi", e);
+                        return self.snapshot_response(false, "validasi", e);
                     }
                 };
-                if let Err(e) = self.polkit.authorize(pid) {
-                    return Response::new(false, self.engine.state(), "polkit", e);
+                // Gerbang start: tolak bila thread start masih jalan atau
+                // state bukan Disconnected/Error. Slot thread dipegang
+                // selama pemeriksaan+spawn agar tidak ada dua start.
+                let mut slot = self.start_thread.lock().unwrap();
+                if slot.is_some() {
+                    return self.snapshot_response(
+                        false,
+                        "state",
+                        "start_tun ditolak: start sebelumnya masih berjalan".into(),
+                    );
                 }
-                self.access.record_owner(uid);
-                let resp = self.engine.start(&req, uid);
-                match self.engine.state() {
-                    State::Connected | State::CleanupFailed { .. } => {}
-                    _ => self.access.clear_owner(),
+                match self.snapshot().state {
+                    State::Disconnected | State::Error { .. } => {}
+                    State::CleanupFailed { .. } => {
+                        return self.snapshot_response(
+                            false,
+                            "cleanup",
+                            "cleanup sebelumnya gagal; jalankan stop_tun untuk mencoba cleanup lagi"
+                                .into(),
+                        );
+                    }
+                    other => {
+                        return self.snapshot_response(
+                            false,
+                            "state",
+                            format!("start_tun ditolak: state sekarang {}", other.as_str()),
+                        );
+                    }
                 }
-                resp
+                self.access.lock().unwrap().record_owner(uid);
+                {
+                    let mut snap = self.shared.lock().unwrap();
+                    snap.state = State::Starting;
+                    snap.stage = "polkit".into();
+                    snap.message = "memproses start_tun…".into();
+                }
+                let daemon = self.clone();
+                *slot = Some(std::thread::spawn(move || {
+                    daemon.run_start_thread(req, uid, pid);
+                }));
+                drop(slot);
+                Response::new(true, &State::Starting, "start", "memproses start_tun…")
             }
             HelperCommand::StopTun => {
-                if let Err(e) = self.access.check_start_stop(uid) {
-                    return Response::new(false, self.engine.state(), "otorisasi", e);
+                if let Err(e) = self.access.lock().unwrap().check_start_stop(uid) {
+                    return self.snapshot_response(false, "otorisasi", e);
                 }
-                if let Err(e) = self.polkit.authorize(pid) {
-                    return Response::new(false, self.engine.state(), "polkit", e);
+                if let Err(e) = self.polkit.lock().unwrap().authorize(pid) {
+                    return self.snapshot_response(false, "polkit", e);
                 }
-                let resp = self.engine.stop();
-                if *self.engine.state() == State::Disconnected {
-                    self.access.clear_owner();
+                // Stop saat Starting: tunggu start tuntas dulu, baru
+                // cleanup — apply tidak pernah balapan dengan cleanup.
+                self.wait_start_done();
+                let resp = self.engine.lock().unwrap().stop();
+                if self.snapshot().state == State::Disconnected {
+                    self.access.lock().unwrap().clear_owner();
                 }
                 resp
             }
         }
     }
+
+    /// Badan thread start: polkit langkah pertama, lalu engine.start
+    /// (konflik → snapshot → journal → spawn → apply → verifikasi).
+    fn run_start_thread(&self, req: ValidatedStart, uid: u32, pid: u32) {
+        if let Err(e) = self.polkit.lock().unwrap().authorize(pid) {
+            self.engine.lock().unwrap().set_error("polkit", e);
+            self.access.lock().unwrap().clear_owner();
+            return;
+        }
+        let _resp = self.engine.lock().unwrap().start(&req, uid);
+        match self.snapshot().state {
+            State::Connected => spawn_monitor(self.clone()),
+            State::CleanupFailed { .. } => {}
+            _ => self.access.lock().unwrap().clear_owner(),
+        }
+    }
 }
 
 /// Layani satu koneksi: baca baris JSON, balas satu baris per request.
-pub fn handle_connection(stream: UnixStream, daemon: &Arc<Mutex<Daemon>>) {
+pub fn handle_connection(stream: UnixStream, daemon: &Daemon) {
     let (uid, pid) = match peer_cred(&stream) {
         Ok(c) => c,
         Err(e) => {
@@ -1683,24 +1847,9 @@ pub fn handle_connection(stream: UnixStream, daemon: &Arc<Mutex<Daemon>>) {
             continue;
         }
         let resp = match serde_json::from_str::<HelperCommand>(&line) {
-            Ok(cmd) => {
-                let mut d = daemon.lock().unwrap();
-                let resp = d.handle(cmd, uid, pid);
-                let connected = *d.engine.state() == State::Connected;
-                drop(d);
-                if connected {
-                    spawn_monitor(Arc::clone(daemon));
-                }
-                resp
-            }
+            Ok(cmd) => daemon.handle(cmd, uid, pid),
             Err(e) => {
-                let d = daemon.lock().unwrap();
-                Response::new(
-                    false,
-                    d.engine.state(),
-                    "validasi",
-                    format!("request tidak valid: {e}"),
-                )
+                daemon.snapshot_response(false, "validasi", format!("request tidak valid: {e}"))
             }
         };
         if writeln!(writer, "{}", resp.to_json_line()).is_err() {
@@ -1709,31 +1858,30 @@ pub fn handle_connection(stream: UnixStream, daemon: &Arc<Mutex<Daemon>>) {
     }
 }
 
-fn spawn_monitor(daemon: Arc<Mutex<Daemon>>) {
+fn spawn_monitor(daemon: Daemon) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(200));
-        let mut d = daemon.lock().unwrap();
-        let acted = d.engine.poll_monitor();
+        let acted = daemon.engine.lock().unwrap().poll_monitor();
         if acted {
-            match d.engine.state() {
+            match daemon.snapshot().state {
                 State::CleanupFailed { .. } => {}
-                _ => d.access.clear_owner(),
+                _ => daemon.access.lock().unwrap().clear_owner(),
             }
             break;
         }
-        if *d.engine.state() != State::Connected {
+        if daemon.snapshot().state != State::Connected {
             break;
         }
     });
 }
 
-/// Loop accept daemon. Setiap koneksi dilayani di thread sendiri; engine
-/// dilindungi Mutex.
-pub fn serve(listener: UnixListener, daemon: Arc<Mutex<Daemon>>) {
+/// Loop accept daemon. Setiap koneksi dilayani di thread sendiri;
+/// status dibaca dari snapshot bersama sehingga tidak menunggu start.
+pub fn serve(listener: UnixListener, daemon: Daemon) {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
-                let d = Arc::clone(&daemon);
+                let d = daemon.clone();
                 std::thread::spawn(move || handle_connection(s, &d));
             }
             Err(e) => {
@@ -2328,22 +2476,31 @@ mod tests {
             dir.join("journal.json"),
             EngineConfig::fast(),
         );
-        let mut daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(DenyPolkit));
+        let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(DenyPolkit));
+        // Start asinkron: balasan segera starting; penolakan polkit
+        // muncul lewat status sebagai Error stage polkit.
         let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1234);
-        assert!(!resp.ok);
-        assert_eq!(resp.stage, "polkit");
-        assert_eq!(daemon.engine.state().as_str(), "disconnected");
-        assert!(shared.lock().unwrap().calls.is_empty());
-        // Status tidak butuh polkit.
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.state, "starting");
+        assert_eq!(resp.stage, "start");
+        daemon.wait_start_done();
         let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234);
-        assert!(resp.ok);
+        assert!(!resp.ok);
+        assert_eq!(resp.state, "error");
+        assert_eq!(resp.stage, "polkit");
+        assert!(shared.lock().unwrap().calls.is_empty());
+        // Status tidak butuh polkit: tetap dijawab (state Error polkit
+        // dilaporkan apa adanya, bukan ditolak otorisasi).
+        let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234);
+        assert_eq!(resp.state, "error");
+        assert_eq!(resp.stage, "polkit");
     }
 
     #[test]
     fn foreign_uid_rejected_by_allow_list() {
         let dir = temp_dir("uid-asing-list");
         let (core, config) = make_core_config(&dir);
-        let mut daemon = Daemon::dry_run(dir.join("journal.json"), vec![current_uid()]);
+        let daemon = Daemon::dry_run(dir.join("journal.json"), vec![current_uid()]);
         let resp = daemon.handle(start_cmd(&core, &config), current_uid() + 9999, 1234);
         assert!(!resp.ok);
         assert_eq!(resp.stage, "otorisasi");
@@ -2357,12 +2514,16 @@ mod tests {
         let dir = temp_dir("uid-pemilik");
         let (core, config) = make_core_config(&dir);
         let uid = current_uid();
-        let mut daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
+        let daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
         // Sebelum ada pemilik, status uid mana pun boleh.
         assert!(daemon.handle(HelperCommand::Status, uid + 9999, 1).ok);
-        // Start oleh uid → jadi pemilik.
+        // Start oleh uid → jadi pemilik (asinkron: tunggu thread start).
         let resp = daemon.handle(start_cmd(&core, &config), uid, 1);
         assert!(resp.ok, "{}", resp.message);
+        assert_eq!(resp.state, "starting");
+        daemon.wait_start_done();
+        let resp = daemon.handle(HelperCommand::Status, uid, 1);
+        assert!(resp.ok && resp.state == "connected", "{resp:?}");
         // UID asing ditolak untuk status & stop.
         assert_eq!(
             daemon.handle(HelperCommand::Status, uid + 9999, 1).stage,
@@ -2381,7 +2542,7 @@ mod tests {
     fn validation_failure_uses_validasi_stage() {
         let dir = temp_dir("stage-validasi");
         let (core, config) = make_core_config(&dir);
-        let mut daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
+        let daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
         let mut cmd = start_cmd(&core, &config);
         if let HelperCommand::StartTun { sni, .. } = &mut cmd {
             *sni = "a;rm".into();
@@ -2389,6 +2550,121 @@ mod tests {
         let resp = daemon.handle(cmd, current_uid(), 1);
         assert!(!resp.ok);
         assert_eq!(resp.stage, "validasi");
+    }
+
+    #[test]
+    fn async_start_returns_starting_then_status_connected() {
+        let dir = temp_dir("async-start");
+        let (core, config) = make_core_config(&dir);
+        let daemon = Daemon::dry_run(dir.join("journal.json"), vec![]);
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1);
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.state, "starting");
+        assert_eq!(resp.stage, "start");
+        // Status bisa dibaca selama start berjalan (tidak terblokir).
+        let mut connected = false;
+        for _ in 0..200 {
+            let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+            if st.state == "connected" {
+                connected = true;
+                break;
+            }
+            assert_eq!(st.state, "starting", "{st:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(connected, "status tidak pernah connected");
+        daemon.wait_start_done();
+        assert!(daemon.handle(HelperCommand::StopTun, current_uid(), 1).ok);
+    }
+
+    #[test]
+    fn async_start_stage_progress_visible_in_status() {
+        let dir = temp_dir("async-stage");
+        let (core, config) = make_core_config(&dir);
+        let runner = MockRunner::dry_run();
+        let engine = Engine::new(
+            Box::new(runner),
+            Box::new(MockCoreSpawner::new(MockCoreBehavior::NeverConnect)),
+            dir.join("journal.json"),
+            EngineConfig::fast(),
+        );
+        let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1);
+        assert_eq!(resp.state, "starting");
+        // Selama menunggu core (timeout 300ms), status harus menunjukkan
+        // stage spawn — bukti stage diperbarui per tahap.
+        let mut saw_spawn = false;
+        for _ in 0..200 {
+            let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+            if st.state == "starting" && st.stage == "spawn" {
+                saw_spawn = true;
+                break;
+            }
+            if st.state == "error" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(saw_spawn, "stage spawn tidak pernah terlihat di status");
+        daemon.wait_start_done();
+        let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+        assert_eq!(st.state, "error");
+        assert_eq!(st.stage, "timeout");
+    }
+
+    #[test]
+    fn async_second_start_rejected_while_starting() {
+        let dir = temp_dir("async-dua-start");
+        let (core, config) = make_core_config(&dir);
+        let engine = Engine::new(
+            Box::new(MockRunner::dry_run()),
+            Box::new(MockCoreSpawner::new(MockCoreBehavior::NeverConnect)),
+            dir.join("journal.json"),
+            EngineConfig::fast(),
+        );
+        let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
+        assert!(
+            daemon
+                .handle(start_cmd(&core, &config), current_uid(), 1)
+                .ok
+        );
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1);
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.stage, "state");
+        daemon.wait_start_done();
+    }
+
+    #[test]
+    fn async_stop_during_starting_waits_and_cleans() {
+        let dir = temp_dir("async-stop-starting");
+        let (core, config) = make_core_config(&dir);
+        let runner = MockRunner::dry_run();
+        let shared = Arc::clone(&runner.state);
+        let engine = Engine::new(
+            Box::new(runner),
+            Box::new(MockCoreSpawner::new(MockCoreBehavior::NeverConnect)),
+            dir.join("journal.json"),
+            EngineConfig::fast(),
+        );
+        let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
+        assert!(
+            daemon
+                .handle(start_cmd(&core, &config), current_uid(), 1)
+                .ok
+        );
+        // Stop saat Starting: menunggu thread start (timeout core) lalu
+        // cleanup; hasil akhir disconnected, journal terhapus, route bersih.
+        let resp = daemon.handle(HelperCommand::StopTun, current_uid(), 1);
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.state, "disconnected");
+        assert!(!dir.join("journal.json").exists());
+        let st = daemon.handle(HelperCommand::Status, current_uid(), 1);
+        assert_eq!(st.state, "disconnected");
+        let calls = shared.lock().unwrap().calls.clone();
+        assert!(
+            calls.iter().any(|c| c.contains("resolvectl revert usque0")),
+            "cleanup harus berjalan: {calls:?}"
+        );
     }
 
     #[test]

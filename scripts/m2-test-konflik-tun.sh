@@ -95,7 +95,12 @@ PY
 }
 
 helper_cmd() {
-  python3 - "$SOCKET" "$@" <<'PY'
+  # Klien socket: kirim satu JSON, cetak balasan helper mentah, keluar
+  # 0 (ok:true) / 2 (ok:false) / 1 (transport gagal atau deadline habis).
+  # Socket timeout TIDAK menghentikan loop: helper start asinkron bisa
+  # sunyi lama (prompt polkit + handshake); yang menentukan hanya
+  # deadline keseluruhan (argumen timeout).
+  python3 - "$SOCKET" "$@" <<'PYEOF'
 import json, socket, sys, time
 
 sock_path = sys.argv[1]
@@ -112,16 +117,15 @@ except Exception as e:
 s.sendall((json.dumps(payload) + "\n").encode())
 
 buf = b""
-verdict = 1
-start = time.time()
-while time.time() - start < timeout:
+deadline = time.time() + timeout
+while time.time() < deadline:
     try:
         chunk = s.recv(65536)
     except socket.timeout:
-        break
+        continue
     except Exception as e:
         print(f"GAGAL baca socket helper: {e}")
-        break
+        sys.exit(1)
     if not chunk:
         break
     buf += chunk
@@ -131,24 +135,22 @@ while time.time() - start < timeout:
         if not text:
             continue
         print("helper:", text)
+        sys.stdout.flush()
         try:
             obj = json.loads(text)
         except Exception:
             continue
-        if obj.get("ok") is False:
-            verdict = 2
-        state = str(obj.get("state", "")).lower()
-        if obj.get("ok") is True or state in ("connected", "disconnected", "idle"):
-            if verdict != 2:
-                verdict = 0
-        if verdict in (0, 2) and (obj.get("ok") is not None or state in ("connected", "error")):
+        if obj.get("ok") is True:
             s.close()
-            sys.exit(verdict)
+            sys.exit(0)
+        if obj.get("ok") is False:
+            s.close()
+            sys.exit(2)
+print(f"GAGAL: tidak ada balasan helper dalam {timeout:.0f} detik")
 s.close()
-sys.exit(verdict)
-PY
+sys.exit(1)
+PYEOF
 }
-
 # --- prasyarat: TUN lain HARUS aktif ----------------------------------------
 echo "-- prasyarat --"
 [ "$(id -u)" != "0" ] || { echo "STOP: jalankan sebagai user biasa."; exit 1; }
@@ -211,19 +213,51 @@ print(json.dumps({
 echo "-- kirim start_tun (diharapkan DITOLAK): $START_JSON"
 RESP="$(helper_cmd "$START_JSON" 30)"
 RC=$?
-echo "-- respons helper utuh --"
+echo "-- respons start_tun --"
 echo "$RESP"
-echo "-- akhir respons (kode helper_cmd=$RC; 2=penolakan ok:false) --"
+echo "-- akhir respons start_tun (kode helper_cmd=$RC) --"
 
-# Jaga-jaga: bila helper keliru menerima, segera stop agar route TUN lain
-# tidak tertimpa lebih lama, lalu tandai GAGAL.
-if [ "$RC" = "0" ]; then
-  hasil GAGAL "start_tun DITERIMA padahal TUN lain aktif ($OTHER)"
-  echo "Mengirim stop_tun darurat agar state kembali..."
-  helper_cmd '{"cmd":"stop_tun"}' 15 || true
-  sleep 2
-elif [ "$RC" = "2" ]; then
-  hasil LULUS "start_tun ditolak helper (ok:false)"
+# start_tun asinkron: balasan starting (RC=0) bukan penolakan — penolakan
+# konflik muncul lewat polling status sebagai Error stage konflik.
+REJECTED=0
+if [ "$RC" = "2" ]; then
+  REJECTED=1
+  hasil LULUS "start_tun ditolak sinkron helper (ok:false)"
+elif [ "$RC" = "0" ]; then
+  echo "-- polling status: menunggu penolakan konflik (maks 180 detik) --"
+  LAST_STAGE=""
+  for _ in $(seq 1 180); do
+    OUT="$(helper_cmd '{"cmd":"status"}' 10 2>/dev/null)" || true
+    LINE="$(echo "$OUT" | tail -1)"
+    STAGE="$(echo "$LINE" | grep -oE '"stage"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1)"
+    if [ "$STAGE" != "$LAST_STAGE" ]; then
+      echo "$LINE"
+      LAST_STAGE="$STAGE"
+    fi
+    if echo "$LINE" | grep -qE '"state"[[:space:]]*:[[:space:]]*"connected"'; then
+      RESP="$RESP
+$LINE"
+      break
+    fi
+    if echo "$LINE" | grep -qE '"state"[[:space:]]*:[[:space:]]*"(error|cleanup_failed)"'; then
+      RESP="$RESP
+$LINE"
+      REJECTED=1
+      break
+    fi
+    sleep 1
+  done
+  echo "-- respons helper utuh (start_tun + status akhir) --"
+  echo "$RESP"
+  echo "-- akhir respons utuh --"
+  if [ "$REJECTED" = "1" ]; then
+    hasil LULUS "start_tun ditolak helper (Error via status)"
+  else
+    hasil GAGAL "start_tun DITERIMA padahal TUN lain aktif ($OTHER)"
+    echo "Mengirim stop_tun darurat agar state kembali..."
+    helper_cmd '{"cmd":"stop_tun"}' 15 || true
+    sleep 2
+  fi
 else
   hasil GAGAL "respons helper tidak jelas (kode $RC) — tempel respons utuh di atas ke chat"
 fi
