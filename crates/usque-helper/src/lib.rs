@@ -956,7 +956,17 @@ pub struct SystemPolkit;
 impl PolkitChecker for SystemPolkit {
     fn authorize(&mut self, pid: u32) -> Result<(), String> {
         let out = std::process::Command::new("pkcheck")
-            .args(["--action-id", POLKIT_ACTION, "--process", &pid.to_string()])
+            // -u: izinkan interaksi pengguna. Tanpa -u, action
+            // auth_admin_keep selalu gagal "Authorization requires
+            // authentication and -u wasn't passed" (terbukti di Tes 1
+            // mesin BlueHat, 10 Desember 2026).
+            .args([
+                "-u",
+                "--action-id",
+                POLKIT_ACTION,
+                "--process",
+                &pid.to_string(),
+            ])
             .output()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
