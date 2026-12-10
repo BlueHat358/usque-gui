@@ -48,10 +48,82 @@ pub fn on_window_close(tray_available: bool) -> WindowCloseAction {
     }
 }
 
-/// Rencana menyembunyikan jendela ke tray. `Visible(false)` saja adalah
-/// no-op di winit Wayland (terbukti di CachyOS BlueHat, 10 Desember
-/// 2026: X tidak bereaksi sama sekali), jadi minimize wajib
-/// menyertainya; minimize bekerja di Wayland maupun X11.
+/// Backend jendela yang benar-benar dipakai proses GUI. Menentukan
+/// cara hide-to-tray bekerja: `Visible(false)` meng-unmap jendela di
+/// X11 (hilang dari taskbar/panel), tetapi no-op di winit Wayland
+/// ("Not possible on Wayland", terbukti di CachyOS KDE Wayland
+/// BlueHat 10 Desember 2026: X hanya minimize dan entri panel tetap
+/// ada). Karena itu sesi Wayland yang punya XWayland menjalankan GUI
+/// lewat backend X11 secara default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowBackend {
+    X11,
+    WaylandNative,
+}
+
+/// Hasil pemilihan backend sebelum `run_native`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackendDecision {
+    pub backend: WindowBackend,
+    /// true = pasang `WINIT_UNIX_BACKEND=x11` sebelum run_native.
+    pub force_x11_env: bool,
+}
+
+/// Pilih backend dari ketersediaan display. `native_override` =
+/// `USQUE_NATIVE_WAYLAND=1`: pengguna memaksa Wayland native walau
+/// XWayland tersedia (hide memakai minimize, entri taskbar tetap ada).
+pub fn choose_backend(
+    wayland_display: bool,
+    x11_display: bool,
+    native_override: bool,
+) -> BackendDecision {
+    if native_override && wayland_display {
+        return BackendDecision {
+            backend: WindowBackend::WaylandNative,
+            force_x11_env: false,
+        };
+    }
+    if wayland_display && x11_display {
+        // Sesi Wayland + XWayland: paksa X11 agar hide benar-benar
+        // meng-unmap jendela dari taskbar/panel.
+        return BackendDecision {
+            backend: WindowBackend::X11,
+            force_x11_env: true,
+        };
+    }
+    if x11_display {
+        return BackendDecision {
+            backend: WindowBackend::X11,
+            force_x11_env: false,
+        };
+    }
+    // Wayland tanpa XWayland, atau tidak ada display terdeteksi:
+    // native; rencana hide Wayland adalah superset yang aman.
+    BackendDecision {
+        backend: WindowBackend::WaylandNative,
+        force_x11_env: false,
+    }
+}
+
+/// Baris log startup untuk keputusan backend (ditampilkan di log GUI).
+pub fn backend_log_id(decision: &BackendDecision) -> &'static str {
+    match (decision.backend, decision.force_x11_env) {
+        (WindowBackend::X11, true) => {
+            "backend XWayland (WINIT_UNIX_BACKEND=x11): X menyembunyikan jendela ke tray (hilang dari panel)"
+        }
+        (WindowBackend::X11, false) => {
+            "backend X11: X menyembunyikan jendela ke tray (hilang dari panel)"
+        }
+        (WindowBackend::WaylandNative, _) => {
+            "backend Wayland native: X minimize ke tray, entri panel tetap ada (set_visible no-op di Wayland); hapus USQUE_NATIVE_WAYLAND / sediakan XWayland untuk hide penuh"
+        }
+    }
+}
+
+/// Rencana menyembunyikan jendela ke tray per backend. X11 cukup
+/// `Visible(false)` (unmap: hilang dari taskbar/panel, tray Buka
+/// menampilkannya lagi). Wayland native: `Visible(false)` no-op,
+/// jadi minimize wajib menyertainya.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HidePlan {
     pub cancel_close: bool,
@@ -59,16 +131,16 @@ pub struct HidePlan {
     pub set_visible_false: bool,
 }
 
-pub fn hide_plan() -> HidePlan {
+pub fn hide_plan(backend: WindowBackend) -> HidePlan {
     HidePlan {
         cancel_close: true,
-        minimize: true,
+        minimize: backend == WindowBackend::WaylandNative,
         set_visible_false: true,
     }
 }
 
-/// Rencana menampilkan lagi jendela dari tray: lawan persis HidePlan
-/// ditambah fokus.
+/// Rencana menampilkan lagi jendela dari tray per backend: lawan
+/// persis HidePlan ditambah fokus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestorePlan {
     pub set_visible_true: bool,
@@ -76,10 +148,10 @@ pub struct RestorePlan {
     pub focus: bool,
 }
 
-pub fn restore_plan() -> RestorePlan {
+pub fn restore_plan(backend: WindowBackend) -> RestorePlan {
     RestorePlan {
         set_visible_true: true,
-        unminimize: true,
+        unminimize: backend == WindowBackend::WaylandNative,
         focus: true,
     }
 }
@@ -166,19 +238,77 @@ mod tests {
     }
 
     #[test]
-    fn hide_plan_minimizes_because_visible_false_is_noop_on_wayland() {
-        let plan = hide_plan();
+    fn backend_wayland_plus_xwayland_forces_x11() {
+        let d = choose_backend(true, true, false);
+        assert_eq!(d.backend, WindowBackend::X11);
+        assert!(d.force_x11_env);
+    }
+
+    #[test]
+    fn backend_native_override_wins_over_xwayland() {
+        let d = choose_backend(true, true, true);
+        assert_eq!(d.backend, WindowBackend::WaylandNative);
+        assert!(!d.force_x11_env);
+    }
+
+    #[test]
+    fn backend_wayland_without_xwayland_stays_native() {
+        let d = choose_backend(true, false, false);
+        assert_eq!(d.backend, WindowBackend::WaylandNative);
+        assert!(!d.force_x11_env);
+    }
+
+    #[test]
+    fn backend_x11_only_needs_no_env() {
+        let d = choose_backend(false, true, false);
+        assert_eq!(d.backend, WindowBackend::X11);
+        assert!(!d.force_x11_env);
+        // Override tanpa Wayland tidak mengubah apa pun.
+        let d = choose_backend(false, true, true);
+        assert_eq!(d.backend, WindowBackend::X11);
+        assert!(!d.force_x11_env);
+    }
+
+    #[test]
+    fn backend_no_display_falls_back_native_superset() {
+        let d = choose_backend(false, false, false);
+        assert_eq!(d.backend, WindowBackend::WaylandNative);
+        assert!(!d.force_x11_env);
+    }
+
+    #[test]
+    fn hide_plan_x11_unmaps_without_minimize() {
+        let plan = hide_plan(WindowBackend::X11);
+        assert!(plan.cancel_close);
+        assert!(!plan.minimize);
+        assert!(plan.set_visible_false);
+    }
+
+    #[test]
+    fn hide_plan_wayland_minimizes_because_visible_false_is_noop() {
+        let plan = hide_plan(WindowBackend::WaylandNative);
         assert!(plan.cancel_close);
         assert!(plan.minimize);
         assert!(plan.set_visible_false);
     }
 
     #[test]
-    fn restore_plan_undoes_hide_and_focuses() {
-        let plan = restore_plan();
-        assert!(plan.set_visible_true);
-        assert!(plan.unminimize);
-        assert!(plan.focus);
+    fn restore_plan_per_backend() {
+        let x11 = restore_plan(WindowBackend::X11);
+        assert!(x11.set_visible_true);
+        assert!(!x11.unminimize);
+        assert!(x11.focus);
+        let wl = restore_plan(WindowBackend::WaylandNative);
+        assert!(wl.set_visible_true);
+        assert!(wl.unminimize);
+        assert!(wl.focus);
+    }
+
+    #[test]
+    fn backend_log_names_consequence() {
+        assert!(backend_log_id(&choose_backend(true, true, false)).contains("XWayland"));
+        assert!(backend_log_id(&choose_backend(false, true, false)).contains("backend X11"));
+        assert!(backend_log_id(&choose_backend(true, false, false)).contains("Wayland native"));
     }
 
     #[test]

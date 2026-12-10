@@ -21,7 +21,27 @@ Pemakaian:
 Catatan: --stop/--status hanya untuk TUN helper. Mode Proxy tidak
 punya daemon: proxy berhenti saat proses GUI ditutup. Menutup jendela
 GUI (X) menyembunyikannya ke tray bila tray tersedia; TUN/proxy tetap
-jalan. Menu tray Keluar memutus + membersihkan lalu keluar proses.";
+jalan. Menu tray Stop & Keluar memutus + membersihkan lalu keluar proses.
+
+Di sesi Wayland dengan XWayland, GUI berjalan lewat backend X11 agar
+X benar-benar menghilangkan jendela dari panel (Visible(false) no-op
+di Wayland native). Pasang USQUE_NATIVE_WAYLAND=1 untuk memaksa
+Wayland native (X menjadi minimize ke tray).";
+
+fn env_present(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn native_wayland_override() -> bool {
+    matches!(
+        std::env::var("USQUE_NATIVE_WAYLAND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    )
+}
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +67,18 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Pilih backend jendela SEBELUM run_native: sesi Wayland yang
+    // punya XWayland memakai backend X11 agar hide-to-tray benar-
+    // benar meng-unmap jendela (Visible(false) no-op di Wayland).
+    let decision = usque_logic::tray::choose_backend(
+        env_present("WAYLAND_DISPLAY"),
+        env_present("DISPLAY"),
+        native_wayland_override(),
+    );
+    if decision.force_x11_env {
+        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+    }
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Usque")
@@ -56,6 +88,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Usque",
         options,
-        Box::new(|_cc| Ok(Box::new(app::UsqueApp::default()))),
+        Box::new(move |_cc| Ok(Box::new(app::UsqueApp::with_backend(decision)))),
     )
 }

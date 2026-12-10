@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
 use usque_logic::tray::{
-    hide_plan, icon_kind, on_tray_disconnect, on_tray_quit, on_window_close, quit_may_proceed,
-    restore_plan, DisconnectAction, QuitAction, WindowCloseAction,
+    backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_tray_quit, on_window_close,
+    quit_may_proceed, restore_plan, BackendDecision, DisconnectAction, QuitAction, WindowBackend,
+    WindowCloseAction,
 };
 use usque_logic::{
     parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
@@ -70,8 +71,11 @@ pub struct UsqueApp {
     // true hanya saat keluar proses memang dikehendaki (Keluar tray
     // sesudah cleanup, atau X tanpa tray).
     allow_close: bool,
-    // Jendela sedang disembunyikan ke tray (minimize+hide).
+    // Jendela sedang disembunyikan ke tray.
     window_hidden: bool,
+    // Backend jendela terpilih sebelum run_native (X11/XWayland vs
+    // Wayland native): menentukan rencana hide/restore ke tray.
+    backend: WindowBackend,
     // field teks untuk settings numerik
     proxy_port_text: String,
     connect_port_text: String,
@@ -120,6 +124,12 @@ fn now_unix() -> u64 {
 
 impl Default for UsqueApp {
     fn default() -> Self {
+        Self::new_with_backend(WindowBackend::WaylandNative)
+    }
+}
+
+impl UsqueApp {
+    fn new_with_backend(backend: WindowBackend) -> Self {
         let settings = load_settings();
         let mut app = UsqueApp {
             state: usque_logic::State::Disconnected,
@@ -151,6 +161,7 @@ impl Default for UsqueApp {
             quit_pending: false,
             allow_close: false,
             window_hidden: false,
+            backend,
         };
         match spawn_tray() {
             Ok(t) => {
@@ -166,6 +177,16 @@ impl Default for UsqueApp {
                 ));
             }
         }
+        app
+    }
+}
+
+impl UsqueApp {
+    /// GUI dengan backend jendela hasil pemilihan di main() sebelum
+    /// run_native; keputusan + konsekuensinya dicatat di log startup.
+    pub fn with_backend(decision: BackendDecision) -> Self {
+        let mut app = Self::new_with_backend(decision.backend);
+        app.push_log(backend_log_id(&decision).into());
         app
     }
 }
@@ -435,7 +456,7 @@ impl UsqueApp {
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
-        let plan = restore_plan();
+        let plan = restore_plan(self.backend);
         if plan.set_visible_true {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
@@ -451,10 +472,11 @@ impl UsqueApp {
         self.window_hidden = false;
     }
 
-    /// Sembunyikan jendela ke tray. Visible(false) saja no-op di
-    /// winit Wayland, jadi minimize selalu menyertainya (hide_plan).
+    /// Sembunyikan jendela ke tray per backend: X11 meng-unmap lewat
+    /// Visible(false) (hilang dari panel); Wayland native memakai
+    /// minimize karena Visible(false) no-op di sana (hide_plan).
     fn hide_window(&mut self, ctx: &egui::Context) {
-        let plan = hide_plan();
+        let plan = hide_plan(self.backend);
         if plan.cancel_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -465,9 +487,14 @@ impl UsqueApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         self.window_hidden = true;
-        self.push_log(
-            "jendela disembunyikan ke tray (minimize+hide); TUN/proxy tetap jalan".into(),
-        );
+        self.push_log(match self.backend {
+            WindowBackend::X11 => {
+                "jendela disembunyikan ke tray (unmap X11); TUN/proxy tetap jalan".into()
+            }
+            WindowBackend::WaylandNative => {
+                "jendela disembunyikan ke tray (minimize+hide); TUN/proxy tetap jalan".into()
+            }
+        });
     }
 
     /// Proses perintah tray + semantik X/Keluar (F19) tiap frame.
@@ -1896,5 +1923,23 @@ mod tray_window_tests {
             .log
             .iter()
             .any(|l| l.contains("ditampilkan lagi dari tray")));
+    }
+
+    #[test]
+    fn hide_x11_logs_unmap_and_backend_startup_log() {
+        let ctx = egui::Context::default();
+        let mut app = UsqueApp::with_backend(BackendDecision {
+            backend: WindowBackend::X11,
+            force_x11_env: true,
+        });
+        assert!(app.log.iter().any(|l| l.contains("backend XWayland")));
+        app.hide_window(&ctx);
+        assert!(app.window_hidden);
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.contains("disembunyikan ke tray (unmap X11)")));
+        app.show_window(&ctx);
+        assert!(!app.window_hidden);
     }
 }
