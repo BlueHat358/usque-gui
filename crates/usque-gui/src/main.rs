@@ -77,7 +77,13 @@ fn main() -> eframe::Result<()> {
         native_wayland_override(),
     );
     if decision.force_x11_env {
-        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        // winit 0.30 tidak lagi membaca WINIT_UNIX_BACKEND (dihapus
+        // sejak 0.29): backend dipilih dari WAYLAND_DISPLAY/DISPLAY,
+        // Wayland menang bila WAYLAND_DISPLAY terisi. Memaksa X11 =
+        // menghapus WAYLAND_DISPLAY + WAYLAND_SOCKET dari env proses
+        // ini sebelum event loop dibuat (DISPLAY XWayland tetap ada).
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
     }
 
     let options = eframe::NativeOptions {

@@ -65,7 +65,7 @@ pub enum WindowBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendDecision {
     pub backend: WindowBackend,
-    /// true = pasang `WINIT_UNIX_BACKEND=x11` sebelum run_native.
+    /// true = hapus `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` sebelum run_native (winit 0.30 memilih backend dari env itu, WINIT_UNIX_BACKEND sudah dihapus sejak 0.29).
     pub force_x11_env: bool,
 }
 
@@ -109,7 +109,7 @@ pub fn choose_backend(
 pub fn backend_log_id(decision: &BackendDecision) -> &'static str {
     match (decision.backend, decision.force_x11_env) {
         (WindowBackend::X11, true) => {
-            "backend XWayland (WINIT_UNIX_BACKEND=x11): X menyembunyikan jendela ke tray (hilang dari panel)"
+            "backend XWayland (WAYLAND_DISPLAY dihapus agar winit memilih X11): X menyembunyikan jendela ke tray (hilang dari panel)"
         }
         (WindowBackend::X11, false) => {
             "backend X11: X menyembunyikan jendela ke tray (hilang dari panel)"
