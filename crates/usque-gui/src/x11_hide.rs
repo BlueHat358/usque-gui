@@ -54,9 +54,8 @@ fn collect_windows(
     pid_atom: u32,
     name_atom: u32,
     utf8_atom: u32,
-    pid: u32,
     depth: usize,
-    out: &mut Vec<Window>,
+    out: &mut Vec<(Window, Option<u32>, String)>,
 ) {
     if depth == 0 {
         return;
@@ -68,26 +67,19 @@ fn collect_windows(
         return;
     };
     for child in tree.children {
-        if window_pid(conn, child, pid_atom) == Some(pid)
-            && window_title(conn, child, name_atom, utf8_atom).contains("Usque")
-        {
-            out.push(child);
+        let pid = window_pid(conn, child, pid_atom);
+        let title = window_title(conn, child, name_atom, utf8_atom);
+        if pid.is_some() || !title.is_empty() {
+            out.push((child, pid, title));
         }
-        collect_windows(
-            conn,
-            child,
-            pid_atom,
-            name_atom,
-            utf8_atom,
-            pid,
-            depth - 1,
-            out,
-        );
+        collect_windows(conn, child, pid_atom, name_atom, utf8_atom, depth - 1, out);
     }
 }
 
-/// Cari XID jendela utama proses ini. Err dengan pesan jujur bila
-/// koneksi X11 gagal atau jendela tidak ketemu.
+/// Cari XID jendela utama proses ini. Pencocokan berjenjang: pid +
+/// judul "Usque", lalu pid saja, lalu judul persis "Usque". Err
+/// menyertakan kandidat yang terlihat agar kegagalan bisa didiagnosis
+/// dari log GUI.
 pub fn find_own_window() -> Result<Window, String> {
     let (conn, screen_num) = x11rb::connect(None).map_err(|e| format!("koneksi X11 gagal: {e}"))?;
     let root = conn
@@ -100,15 +92,30 @@ pub fn find_own_window() -> Result<Window, String> {
     let name_atom = intern(&conn, b"_NET_WM_NAME")?;
     let utf8_atom = intern(&conn, b"UTF8_STRING")?;
     let pid = std::process::id();
-    let mut found = Vec::new();
-    // KWin me-reparent jendela klien ke frame window: telusuri 3 lapis.
-    collect_windows(
-        &conn, root, pid_atom, name_atom, utf8_atom, pid, 3, &mut found,
-    );
-    found
-        .first()
-        .copied()
-        .ok_or_else(|| "jendela X11 proses ini tidak ditemukan".to_string())
+    let mut all = Vec::new();
+    // KWin me-reparent jendela klien ke frame window: telusuri 4 lapis.
+    collect_windows(&conn, root, pid_atom, name_atom, utf8_atom, 4, &mut all);
+    if let Some((win, _, _)) = all
+        .iter()
+        .find(|(_, p, t)| *p == Some(pid) && t.contains("Usque"))
+    {
+        return Ok(*win);
+    }
+    if let Some((win, _, _)) = all.iter().find(|(_, p, _)| *p == Some(pid)) {
+        return Ok(*win);
+    }
+    if let Some((win, _, _)) = all.iter().find(|(_, _, t)| t == "Usque") {
+        return Ok(*win);
+    }
+    let candidates: Vec<String> = all
+        .iter()
+        .take(10)
+        .map(|(w, p, t)| format!("{w:#x} pid={p:?} judul={t:?}"))
+        .collect();
+    Err(format!(
+        "jendela X11 proses ini (pid {pid}) tidak ditemukan; kandidat: [{}]",
+        candidates.join("; ")
+    ))
 }
 
 /// Unmap jendela (hilang dari panel). `cached` dipakai bila ada;
