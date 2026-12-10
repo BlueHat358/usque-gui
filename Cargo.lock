@@ -2687,6 +2687,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "usque-logic",
+ "x11rb",
 ]
 
 [[package]]

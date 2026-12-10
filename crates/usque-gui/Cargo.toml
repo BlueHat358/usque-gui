@@ -12,3 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["socks-proxy"] }
 ksni = { version = "0.3", features = ["blocking"] }
+# Unmap/map langsung jendela X11 untuk hide-to-tray: ViewportCommand
+# Visible(false) pada root viewport tidak meng-unmap di eframe 0.32
+# (bukti lapangan), jadi jalur X11 memakai x11rb langsung.
+x11rb = "0.13"

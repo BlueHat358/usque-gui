@@ -69,6 +69,7 @@ pub struct UsqueApp {
     // Menu tray Keluar menunggu cleanup bersih sebelum proses keluar.
     quit_pending: bool,
     quit_started: Option<Instant>,
+    x11_window: Option<u32>,
     // true hanya saat keluar proses memang dikehendaki (Keluar tray
     // sesudah cleanup, atau X tanpa tray).
     allow_close: bool,
@@ -161,6 +162,7 @@ impl UsqueApp {
             tray: None,
             quit_pending: false,
             quit_started: None,
+            x11_window: None,
             allow_close: false,
             window_hidden: false,
             backend,
@@ -470,7 +472,22 @@ impl UsqueApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         let plan = restore_plan(self.backend);
-        if plan.set_visible_true {
+        if self.backend == WindowBackend::X11 {
+            // Pasangan unmap langsung: map langsung lewat x11rb.
+            match crate::x11_hide::show(self.x11_window) {
+                Ok(win) => {
+                    self.x11_window = Some(win);
+                }
+                Err(e) => {
+                    self.push_log(format!(
+                        "map X11 langsung gagal ({e}); fallback Visible(true)"
+                    ));
+                    if plan.set_visible_true {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
+                }
+            }
+        } else if plan.set_visible_true {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
         if plan.unminimize {
@@ -485,9 +502,10 @@ impl UsqueApp {
         self.window_hidden = false;
     }
 
-    /// Sembunyikan jendela ke tray per backend: X11 meng-unmap lewat
-    /// Visible(false) (hilang dari panel); Wayland native memakai
-    /// minimize karena Visible(false) no-op di sana (hide_plan).
+    /// Sembunyikan jendela ke tray per backend. X11: unmap langsung
+    /// lewat x11rb (Visible(false) root viewport tidak meng-unmap di
+    /// eframe 0.32 — bukti lapangan), fallback Visible(false) bila
+    /// unmap langsung gagal. Wayland native: minimize (hide_plan).
     fn hide_window(&mut self, ctx: &egui::Context) {
         let plan = hide_plan(self.backend);
         if plan.cancel_close {
@@ -496,18 +514,30 @@ impl UsqueApp {
         if plan.minimize {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        if plan.set_visible_false {
+        let mut how = "minimize+hide".to_string();
+        if self.backend == WindowBackend::X11 {
+            match crate::x11_hide::hide(self.x11_window) {
+                Ok(win) => {
+                    self.x11_window = Some(win);
+                    how = format!("unmap X11 langsung (window {win:#x})");
+                }
+                Err(e) => {
+                    self.push_log(format!(
+                        "unmap X11 langsung gagal ({e}); fallback Visible(false)"
+                    ));
+                    if plan.set_visible_false {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    how = "Visible(false) fallback".to_string();
+                }
+            }
+        } else if plan.set_visible_false {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         self.window_hidden = true;
-        self.push_log(match self.backend {
-            WindowBackend::X11 => {
-                "jendela disembunyikan ke tray (unmap X11); TUN/proxy tetap jalan".into()
-            }
-            WindowBackend::WaylandNative => {
-                "jendela disembunyikan ke tray (minimize+hide); TUN/proxy tetap jalan".into()
-            }
-        });
+        self.push_log(format!(
+            "jendela disembunyikan ke tray ({how}); TUN/proxy tetap jalan"
+        ));
     }
 
     /// Proses perintah tray + semantik X/Keluar (F19) tiap frame.

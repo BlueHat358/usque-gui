@@ -5,6 +5,7 @@ mod paths;
 mod system_proxy;
 mod trace_client;
 mod tray;
+mod x11_hide;
 
 const HELP: &str = "\
 Usque — GUI WARP via MASQUE
