@@ -5,7 +5,7 @@
 
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
-use usque_logic::{parse_trace, TraceInfo};
+use usque_logic::{parse_trace, ProxyType, TraceInfo};
 
 pub const TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 
@@ -22,9 +22,19 @@ fn fetch_trace(agent: ureq::Agent) -> Result<TraceInfo, String> {
 /// Satu percobaan trace lewat SOCKS (sinkron, timeout pendek).
 /// Request ini sendiri adalah outbound activity yang memicu core
 /// membangun tunnel (core connect secara lazy).
-pub fn trace_via_socks_once(port: u16, timeout: Duration) -> Result<TraceInfo, String> {
-    let proxy = ureq::Proxy::new(format!("socks5://127.0.0.1:{port}"))
-        .map_err(|e| format!("proxy tidak valid: {e}"))?;
+/// Satu percobaan trace lewat proxy lokal sesuai tipe (sinkron,
+/// timeout pendek). Request ini sendiri adalah outbound activity
+/// yang memicu core membangun tunnel (core connect secara lazy).
+pub fn trace_via_proxy_once(
+    proxy_type: ProxyType,
+    port: u16,
+    timeout: Duration,
+) -> Result<TraceInfo, String> {
+    let url = match proxy_type {
+        ProxyType::Socks5 => format!("socks5://127.0.0.1:{port}"),
+        ProxyType::Http => format!("http://127.0.0.1:{port}"),
+    };
+    let proxy = ureq::Proxy::new(url).map_err(|e| format!("proxy tidak valid: {e}"))?;
     let agent = ureq::AgentBuilder::new()
         .proxy(proxy)
         .timeout(timeout)
@@ -32,11 +42,18 @@ pub fn trace_via_socks_once(port: u16, timeout: Duration) -> Result<TraceInfo, S
     fetch_trace(agent)
 }
 
+pub fn trace_via_socks_once(port: u16, timeout: Duration) -> Result<TraceInfo, String> {
+    trace_via_proxy_once(ProxyType::Socks5, port, timeout)
+}
+
 /// Cek trace lewat SOCKS dengan retry: tunnel core baru terbentuk
 /// setelah ada traffic, jadi percobaan pertama bisa gagal/timeout
 /// selagi handshake berjalan. Berhenti pada warp aktif pertama;
 /// percobaan habis -> error terakhir.
-pub fn fetch_trace_via_socks_retry(port: u16) -> Receiver<Result<TraceInfo, String>> {
+pub fn fetch_trace_via_proxy_retry(
+    proxy_type: ProxyType,
+    port: u16,
+) -> Receiver<Result<TraceInfo, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut last_err = String::from("cek trace belum dicoba");
@@ -44,7 +61,7 @@ pub fn fetch_trace_via_socks_retry(port: u16) -> Receiver<Result<TraceInfo, Stri
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(2));
             }
-            match trace_via_socks_once(port, Duration::from_secs(12)) {
+            match trace_via_proxy_once(proxy_type, port, Duration::from_secs(12)) {
                 Ok(info) if info.warp.is_warp() => {
                     let _ = tx.send(Ok(info));
                     return;
@@ -63,19 +80,18 @@ pub fn fetch_trace_via_socks_retry(port: u16) -> Receiver<Result<TraceInfo, Stri
     rx
 }
 
-pub fn fetch_trace_via_socks(port: u16) -> Receiver<Result<TraceInfo, String>> {
+/// Cek trace satu kali lewat proxy lokal sesuai tipe.
+pub fn fetch_trace_via_proxy(
+    proxy_type: ProxyType,
+    port: u16,
+) -> Receiver<Result<TraceInfo, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let result = (|| -> Result<TraceInfo, String> {
-            let proxy = ureq::Proxy::new(format!("socks5://127.0.0.1:{port}"))
-                .map_err(|e| format!("proxy tidak valid: {e}"))?;
-            let agent = ureq::AgentBuilder::new()
-                .proxy(proxy)
-                .timeout(Duration::from_secs(15))
-                .build();
-            fetch_trace(agent)
-        })();
-        let _ = tx.send(result);
+        let _ = tx.send(trace_via_proxy_once(
+            proxy_type,
+            port,
+            Duration::from_secs(15),
+        ));
     });
     rx
 }

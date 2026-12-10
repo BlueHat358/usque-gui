@@ -20,9 +20,12 @@ fn transport_args(transport: Transport, sni: &str, connect_port: u16) -> Vec<Str
     args
 }
 
-pub fn build_socks_args(settings: &Settings) -> Vec<String> {
+/// Argumen proxy lokal sesuai `settings.proxy_type`: SOCKS5 memakai
+/// perintah `socks`, HTTP memakai `http-proxy` (CONNECT, TCP saja).
+/// Keduanya menerima flag transport/SNI/status-json yang sama.
+pub fn build_proxy_args(settings: &Settings) -> Vec<String> {
     let mut args = vec![
-        "socks".to_string(),
+        settings.proxy_type.core_command().to_string(),
         "-b".to_string(),
         settings.bind.clone(),
         "-p".to_string(),
@@ -39,6 +42,13 @@ pub fn build_socks_args(settings: &Settings) -> Vec<String> {
         args.push(settings.mtu.to_string());
     }
     args
+}
+
+/// Kompatibilitas: argumen SOCKS5 (diagnosa + pemanggil lama).
+pub fn build_socks_args(settings: &Settings) -> Vec<String> {
+    let mut s = settings.clone();
+    s.proxy_type = crate::settings::ProxyType::Socks5;
+    build_proxy_args(&s)
 }
 
 pub fn build_nativetun_args(settings: &Settings, iface: &str) -> Vec<String> {
@@ -127,6 +137,27 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-n", "usque0"]));
         assert!(args.windows(2).any(|w| w == ["--connect-port", "8443"]));
         assert!(args.windows(2).any(|w| w == ["--mtu", "1400"]));
+    }
+
+    #[test]
+    fn http_proxy_type_uses_http_proxy_command() {
+        let s = Settings {
+            proxy_type: crate::settings::ProxyType::Http,
+            transport: Transport::Http2,
+            sni_bug: "io.ruangguru.com".into(),
+            ..Settings::default()
+        };
+        let args = build_proxy_args(&s);
+        assert_eq!(args[0], "http-proxy");
+        assert!(args.windows(2).any(|w| w == ["-b", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["-p", "1080"]));
+        assert!(args.contains(&"--status-json".to_string()));
+        assert!(args.contains(&"--http2".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--sni-address", "io.ruangguru.com"]));
+        // build_socks_args tetap SOCKS5 apa pun tipe settings (diagnosa).
+        assert_eq!(build_socks_args(&s)[0], "socks");
     }
 
     #[test]

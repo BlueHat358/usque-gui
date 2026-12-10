@@ -1,19 +1,28 @@
 use crate::core_proc::{run_once, CoreMsg, CoreProc};
 use crate::helper_client::{map_helper_state, HelperClient, HelperOutcome, StartTunParams};
 use crate::paths;
+use crate::system_proxy::{ApplyOutcome, SystemProxyManager, SystemRunner};
 use crate::trace_client::{
-    fetch_trace_direct, fetch_trace_via_socks, fetch_trace_via_socks_retry, trace_via_socks_once,
+    fetch_trace_direct, fetch_trace_via_proxy, fetch_trace_via_proxy_retry, trace_via_socks_once,
 };
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use usque_logic::core_args::{build_attempt_socks_args, build_register_args, build_socks_args};
+use usque_logic::core_args::{build_attempt_socks_args, build_proxy_args, build_register_args};
 use usque_logic::{
-    parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, Settings,
-    StatusKind, TraceInfo, Transport, Winner,
+    parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
+    ProxyType, Settings, StatusKind, TraceInfo, Transport, Winner,
 };
+
+fn backend_labels(backends: &[ProxyBackend]) -> String {
+    backends
+        .iter()
+        .map(|b| b.label_id())
+        .collect::<Vec<_>>()
+        .join("+")
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
@@ -44,6 +53,8 @@ pub struct UsqueApp {
     register_rx: Option<Receiver<Result<String, String>>>,
     trace_rx: Option<Receiver<Result<TraceInfo, String>>>,
     trace: Option<TraceInfo>,
+    // Proxy sistem (F18): snapshot/backup/apply/restore SOCKS lokal.
+    system_proxy: SystemProxyManager,
     diag_rx: Option<Receiver<DiagMsg>>,
     log: Vec<String>,
     notice: Option<String>,
@@ -115,6 +126,10 @@ impl Default for UsqueApp {
             register_rx: None,
             trace_rx: None,
             trace: None,
+            system_proxy: SystemProxyManager::new(
+                Box::new(SystemRunner),
+                paths::system_proxy_backup_path(),
+            ),
             diag_rx: None,
             log: Vec::new(),
             notice: None,
@@ -152,6 +167,70 @@ impl UsqueApp {
         match transition(&self.state, &event) {
             Ok(next) => self.state = next,
             Err(e) => self.push_log(format!("transisi ditolak: {e}")),
+        }
+    }
+
+    /// Proxy sistem (F18) hanya boleh menunjuk SOCKS lokal selama
+    /// sesi Proxy benar-benar terhubung.
+    fn system_proxy_should_apply(&self) -> bool {
+        self.settings.system_proxy
+            && matches!(
+                self.state,
+                usque_logic::State::Connected {
+                    mode: Mode::Proxy,
+                    ..
+                }
+            )
+    }
+
+    /// Rekonsiliasi proxy sistem dengan state+checkbox saat ini.
+    /// Dipanggil sesudah transisi connect/disconnect/error, toggle
+    /// checkbox, simpan port, dan startup (stale-restore). Apply
+    /// hanya saat Connected{Proxy}+tercek; selain itu restore bila
+    /// masih terpasang/ada backup.
+    fn sync_system_proxy(&mut self) {
+        if self.system_proxy_should_apply() {
+            match self
+                .system_proxy
+                .apply(self.settings.proxy_type, self.settings.proxy_port)
+            {
+                Ok(ApplyOutcome::Applied {
+                    backends,
+                    proxy_type,
+                    port,
+                }) => {
+                    self.push_log(format!(
+                        "proxy sistem diterapkan ({}) ke {} 127.0.0.1:{port}",
+                        backend_labels(&backends),
+                        proxy_type.label_id()
+                    ));
+                }
+                Ok(ApplyOutcome::Reapplied {
+                    backends,
+                    proxy_type,
+                    port,
+                }) => {
+                    self.push_log(format!(
+                        "proxy sistem diperbarui ({}) ke {} 127.0.0.1:{port}",
+                        backend_labels(&backends),
+                        proxy_type.label_id()
+                    ));
+                }
+                Ok(ApplyOutcome::AlreadyApplied) => {}
+                Err(e) => {
+                    self.notice = Some(format!("Proxy sistem gagal diterapkan: {e}"));
+                }
+            }
+        } else if self.system_proxy.is_applied() || self.system_proxy.has_backup() {
+            match self.system_proxy.restore() {
+                Ok(true) => {
+                    self.push_log("proxy sistem dipulihkan ke pengaturan semula".into());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.notice = Some(e);
+                }
+            }
         }
     }
 
@@ -202,21 +281,29 @@ impl UsqueApp {
             Mode::Tun => self.connect_tun(),
             Mode::Proxy => {
                 self.apply(Event::Connect(Mode::Proxy));
-                let args = build_socks_args(&self.settings);
+                let args = build_proxy_args(&self.settings);
                 match CoreProc::spawn(&paths::core_binary(), &paths::warp_config_path(), &args) {
                     Ok((proc, rx)) => {
                         self.core = Some(proc);
                         self.core_rx = Some(rx);
-                        self.push_log(format!("core socks jalan: {}", args.join(" ")));
+                        self.push_log(format!(
+                            "core {} jalan: {}",
+                            self.settings.proxy_type.label_id(),
+                            args.join(" ")
+                        ));
                         // Core connect secara lazy: tunnel baru dibangun
                         // saat ada outbound activity. Cek trace lewat
-                        // SOCKS adalah pemicunya sekaligus verifikasi F14.
-                        self.push_log("memicu tunnel: cek trace lewat SOCKS…".into());
-                        self.trace_rx = Some(fetch_trace_via_socks_retry(self.settings.proxy_port));
+                        // proxy adalah pemicunya sekaligus verifikasi F14.
+                        self.push_log("memicu tunnel: cek trace lewat proxy…".into());
+                        self.trace_rx = Some(fetch_trace_via_proxy_retry(
+                            self.settings.proxy_type,
+                            self.settings.proxy_port,
+                        ));
                     }
                     Err(e) => {
                         self.apply(Event::CoreError(e.clone()));
                         self.notice = Some(e);
+                        self.sync_system_proxy();
                     }
                 }
             }
@@ -316,6 +403,7 @@ impl UsqueApp {
             self.apply(Event::Disconnect);
             self.begin_tun_stop();
             self.push_log("memutuskan TUN lewat helper…".into());
+            self.sync_system_proxy();
             return;
         }
         self.apply(Event::Disconnect);
@@ -326,6 +414,30 @@ impl UsqueApp {
         self.trace = None;
         self.apply(Event::CoreStopped);
         self.push_log("core dihentikan".into());
+        // Proxy sistem tidak boleh menunjuk SOCKS/HTTP yang sudah mati.
+        self.sync_system_proxy();
+    }
+
+    /// Ganti tipe proxy saat Connected{Proxy}: restart core dengan
+    /// perintah tipe baru; proxy sistem di-restore oleh disconnect
+    /// lalu di-apply ulang (tipe baru) saat Connected lagi.
+    fn restart_proxy_core(&mut self) {
+        if !matches!(
+            self.state,
+            usque_logic::State::Connected {
+                mode: Mode::Proxy,
+                ..
+            }
+        ) {
+            return;
+        }
+        self.push_log(format!(
+            "tipe proxy diganti ke {}; core di-restart…",
+            self.settings.proxy_type.label_id()
+        ));
+        self.mode = Mode::Proxy;
+        self.disconnect();
+        self.connect();
     }
 
     fn start_diagnosis(&mut self) {
@@ -391,9 +503,12 @@ impl UsqueApp {
                                         ev.transport.as_deref().unwrap_or("?"),
                                         ev.endpoint.as_deref().unwrap_or("?")
                                     ));
+                                    self.sync_system_proxy();
                                     if self.trace_rx.is_none() && self.trace.is_none() {
-                                        self.trace_rx =
-                                            Some(fetch_trace_via_socks(self.settings.proxy_port));
+                                        self.trace_rx = Some(fetch_trace_via_proxy(
+                                            self.settings.proxy_type,
+                                            self.settings.proxy_port,
+                                        ));
                                     }
                                 }
                                 StatusKind::Disconnected => {
@@ -408,6 +523,7 @@ impl UsqueApp {
                                         ev.message.as_deref().unwrap_or("")
                                     );
                                     self.apply(Event::CoreError(detail));
+                                    self.sync_system_proxy();
                                 }
                                 StatusKind::Unknown => {}
                             }
@@ -423,6 +539,7 @@ impl UsqueApp {
                                 | usque_logic::State::Connected { .. }
                         ) {
                             self.apply(Event::CoreError("core berhenti".into()));
+                            self.sync_system_proxy();
                         }
                     }
                 }
@@ -461,6 +578,7 @@ impl UsqueApp {
                                     self.apply(Event::CoreConnected {
                                         since_unix: now_unix(),
                                     });
+                                    self.sync_system_proxy();
                                 }
                                 self.push_log(format!(
                                     "verifikasi WARP: warp aktif, egress {} ({})",
@@ -535,6 +653,7 @@ impl UsqueApp {
             {
                 self.core = None;
                 self.apply(Event::CoreError("core berhenti tak terduga".into()));
+                self.sync_system_proxy();
             }
         }
         if request_repaint {
@@ -731,6 +850,7 @@ impl UsqueApp {
             self.begin_tun_stop();
         } else {
             self.disconnect_core_only();
+            self.sync_system_proxy();
         }
     }
 
@@ -1079,6 +1199,15 @@ impl eframe::App for UsqueApp {
         if !self.startup_synced {
             self.startup_synced = true;
             self.begin_startup_sync();
+            // Backup proxy sistem tertinggal dari sesi yang mati
+            // sebelum restore wajib dipulihkan sekarang.
+            match self.system_proxy.restore_stale_on_startup(&self.state) {
+                Ok(true) => {
+                    self.push_log("proxy sistem dipulihkan dari backup sesi sebelumnya".into());
+                }
+                Ok(false) => {}
+                Err(e) => self.notice = Some(e),
+            }
         }
         self.poll_channels(ctx);
         egui::SidePanel::left("nav")
@@ -1197,6 +1326,14 @@ impl UsqueApp {
             ));
         }
         ui.label("Traffic: belum diukur di M1 (counter menyusul bersama status core).");
+        if self.active_mode() == Mode::Proxy {
+            ui.label(format!(
+                "Proxy lokal: {} 127.0.0.1:{}",
+                self.settings.proxy_type.label_id(),
+                self.settings.proxy_port
+            ));
+            self.ui_system_proxy_controls(ui);
+        }
         if self.active_mode() == Mode::Tun {
             match (&self.helper_stage, &self.helper_message) {
                 (Some(stage), Some(message)) if !message.trim().is_empty() => {
@@ -1215,11 +1352,59 @@ impl UsqueApp {
         }
     }
 
+    /// Checkbox + status proxy sistem (F18), dipakai layar Proxy dan
+    /// dicerminkan di Home. Toggle langsung menyimpan settings dan
+    /// merekonsiliasi apply/restore.
+    fn ui_system_proxy_controls(&mut self, ui: &mut egui::Ui) {
+        let mut checked = self.settings.system_proxy;
+        if ui.checkbox(&mut checked, "Proxy sistem").changed() {
+            self.settings.system_proxy = checked;
+            save_settings(&self.settings);
+            self.sync_system_proxy();
+        }
+        ui.label(
+            "Bila aktif, aplikasi yang menghormati proxy sistem akan lewat WARP.              Aplikasi dengan setting proxy sendiri tidak terpengaruh.",
+        );
+        if self.system_proxy.is_applied() {
+            ui.label(format!(
+                "Proxy sistem aktif: {} 127.0.0.1:{} ({})",
+                self.system_proxy
+                    .applied_type()
+                    .map(|t| t.label_id())
+                    .unwrap_or("?"),
+                self.system_proxy.applied_port().unwrap_or(0),
+                backend_labels(&self.system_proxy.applied_backends())
+            ));
+        } else if self.settings.system_proxy {
+            ui.label("Proxy sistem akan diterapkan begitu Proxy terhubung.");
+        }
+    }
+
     fn ui_proxy(&mut self, ui: &mut egui::Ui) {
         ui.heading("Proxy lokal");
+        ui.label("Tipe proxy:");
+        ui.horizontal(|ui| {
+            let mut proxy_type = self.settings.proxy_type;
+            let socks = ui
+                .radio_value(&mut proxy_type, ProxyType::Socks5, "SOCKS5")
+                .changed();
+            let http = ui
+                .radio_value(&mut proxy_type, ProxyType::Http, "HTTP")
+                .changed();
+            if socks || http {
+                self.settings.proxy_type = proxy_type;
+                save_settings(&self.settings);
+                // Ganti tipe saat terhubung = restart core + re-apply
+                // proxy sistem dengan field tipe baru.
+                self.restart_proxy_core();
+            }
+        });
+        ui.label("SOCKS5 mendukung UDP; HTTP (CONNECT) hanya TCP.");
         ui.label(format!(
-            "SOCKS5: {}:{}",
-            self.settings.bind, self.settings.proxy_port
+            "{}: {}:{}",
+            self.settings.proxy_type.label_id(),
+            self.settings.bind,
+            self.settings.proxy_port
         ));
         ui.label("Bind default 127.0.0.1 — proxy tidak terbuka ke jaringan lokal.");
         ui.horizontal(|ui| {
@@ -1236,10 +1421,14 @@ impl UsqueApp {
                 Ok(()) => {
                     save_settings(&self.settings);
                     self.notice = Some("Pengaturan proxy tersimpan.".into());
+                    // Port berubah saat Connected+tercek = re-apply.
+                    self.sync_system_proxy();
                 }
                 Err(e) => self.notice = Some(e),
             }
         }
+        ui.separator();
+        self.ui_system_proxy_controls(ui);
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
@@ -1299,6 +1488,7 @@ impl UsqueApp {
                 Ok(()) => {
                     save_settings(&self.settings);
                     self.notice = Some("Pengaturan tersimpan.".into());
+                    self.sync_system_proxy();
                 }
                 Err(e) => self.notice = Some(e),
             }
@@ -1393,5 +1583,140 @@ mod startup_sync_tests {
         let keep = app.handle_tun_msg(TunMsg::StartupIdle);
         assert!(!keep);
         assert!(matches!(app.state, usque_logic::State::Disconnected));
+    }
+}
+
+#[cfg(test)]
+mod system_proxy_state_tests {
+    use super::*;
+    use crate::system_proxy::CommandRunner;
+    use std::sync::{Arc, Mutex};
+    use usque_logic::CommandSpec;
+
+    struct MockRunner {
+        commands: Arc<Mutex<Vec<CommandSpec>>>,
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run(&mut self, command: &CommandSpec) -> Result<String, String> {
+            self.commands.lock().unwrap().push(command.clone());
+            Ok(
+                match (
+                    command.program.as_str(),
+                    command.args.last().map(String::as_str),
+                ) {
+                    ("gsettings", Some("mode")) => "'none'\n".into(),
+                    ("gsettings", Some("host")) => "''\n".into(),
+                    ("gsettings", Some("port")) => "1080\n".into(),
+                    ("kreadconfig6", Some("ProxyType")) => "0\n".into(),
+                    _ => String::new(),
+                },
+            )
+        }
+
+        fn command_exists(&self, program: &str) -> bool {
+            matches!(program, "gsettings" | "kwriteconfig6")
+        }
+    }
+
+    fn app_with_mock(
+        test_name: &str,
+    ) -> (UsqueApp, Arc<Mutex<Vec<CommandSpec>>>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "usque-app-sysproxy-{}-{test_name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup = dir.join("system-proxy-backup.json");
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let mut app = UsqueApp {
+            system_proxy: SystemProxyManager::new(
+                Box::new(MockRunner {
+                    commands: commands.clone(),
+                }),
+                backup.clone(),
+            ),
+            ..UsqueApp::default()
+        };
+        app.settings.system_proxy = true;
+        app.settings.proxy_type = ProxyType::Socks5;
+        app.settings.proxy_port = 1080;
+        (app, commands, backup)
+    }
+
+    fn connected_proxy(app: &mut UsqueApp) {
+        app.state = usque_logic::State::Connected {
+            mode: Mode::Proxy,
+            since_unix: 1,
+        };
+    }
+
+    #[test]
+    fn checked_while_disconnected_does_not_apply() {
+        let (mut app, commands, backup) = app_with_mock("disconnected");
+        app.sync_system_proxy();
+        assert!(commands.lock().unwrap().is_empty());
+        assert!(!backup.exists());
+        assert!(!app.system_proxy.is_applied());
+    }
+
+    #[test]
+    fn connected_and_checked_applies() {
+        let (mut app, commands, backup) = app_with_mock("connected");
+        connected_proxy(&mut app);
+        app.sync_system_proxy();
+        assert!(app.system_proxy.is_applied());
+        assert!(backup.exists());
+        assert!(commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.args.contains(&"'manual'".to_string())));
+    }
+
+    #[test]
+    fn disconnect_restores_system_proxy() {
+        let (mut app, _commands, backup) = app_with_mock("disconnect");
+        connected_proxy(&mut app);
+        app.sync_system_proxy();
+        assert!(app.system_proxy.is_applied());
+        app.disconnect();
+        assert!(matches!(app.state, usque_logic::State::Disconnected));
+        assert!(!app.system_proxy.is_applied());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn uncheck_while_connected_restores() {
+        let (mut app, _commands, backup) = app_with_mock("uncheck");
+        connected_proxy(&mut app);
+        app.sync_system_proxy();
+        app.settings.system_proxy = false;
+        app.sync_system_proxy();
+        assert!(!app.system_proxy.is_applied());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn type_change_restarts_core_and_restores_old_fields() {
+        let (mut app, _commands, backup) = app_with_mock("type-change");
+        connected_proxy(&mut app);
+        app.sync_system_proxy();
+        assert!(app.system_proxy.is_applied());
+        app.settings.proxy_type = ProxyType::Http;
+        app.restart_proxy_core();
+        // Restart meninggalkan Connected lama; proxy sistem lama sudah
+        // di-restore oleh disconnect (core pengganti tidak ada di
+        // lingkungan tes, jadi connect ulang berakhir Error jujur).
+        assert!(!matches!(
+            app.state,
+            usque_logic::State::Connected {
+                mode: Mode::Proxy,
+                since_unix: 1
+            }
+        ));
+        assert!(!app.system_proxy.is_applied());
+        assert!(!backup.exists());
     }
 }

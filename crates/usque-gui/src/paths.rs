@@ -18,6 +18,12 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
+/// Backup snapshot proxy sistem (F18): nilai lama sebelum apply,
+/// dipakai restore termasuk stale-restore sesudah crash.
+pub fn system_proxy_backup_path() -> PathBuf {
+    config_dir().join("system-proxy-backup.json")
+}
+
 /// Binary core: env USQUE_CORE, lalu sibling di samping executable GUI
 /// (`usque`, `usque-core`, `usque-core-dev` untuk artifact dev), lalu
 /// lokasi install baku `/usr/lib/usque-gui/usque`, terakhir `usque`

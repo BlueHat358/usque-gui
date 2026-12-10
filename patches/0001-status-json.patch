@@ -1,7 +1,7 @@
 From: Usque GUI fork (BlueHat)
 Subject: [PATCH] api/cmd: status JSON per baris untuk GUI + redaksi secret
 
-Menambah flag --status-json pada socks dan nativetun. Bila aktif, event
+Menambah flag --status-json pada socks, http-proxy, dan nativetun. Bila aktif, event
 connected/disconnected/error ditulis sebagai satu baris JSON ke stdout
 (field: event, mode, iface, ipv4, ipv6, endpoint, transport, sni, code,
 message). Pesan error melewati RedactSecrets agar private_key,
@@ -139,6 +139,40 @@ index 5f06187..a66e890 100644
  
  		if cfg.OnDisconnect != "" {
  			env := cloneHookEnv(cfg.HookEnv)
+diff --git a/cmd/httpproxy.go b/cmd/httpproxy.go
+index 505cffa..3e2a6c2 100644
+--- a/cmd/httpproxy.go
++++ b/cmd/httpproxy.go
+@@ -228,6 +228,12 @@ var httpProxyCmd = &cobra.Command{
+ 			return
+ 		}
+ 
++		statusJSON, err := cmd.Flags().GetBool("status-json")
++		if err != nil {
++			cmd.Printf("Failed to get status-json flag: %v\n", err)
++			return
++		}
++
+ 		hookEnv := map[string]string{
+ 			"USQUE_MODE": "http-proxy",
+ 			"USQUE_IPV4": config.AppConfig.IPv4,
+@@ -261,6 +267,9 @@ var httpProxyCmd = &cobra.Command{
+ 			OnConnect:         onConnect,
+ 			OnDisconnect:      onDisconnect,
+ 			HookEnv:           hookEnv,
++			StatusJSON:        statusJSON,
++			Mode:              "http-proxy",
++			SNI:               sni,
+ 		})
+ 
+ 		server := &http.Server{
+@@ -450,5 +459,6 @@ func init() {
+ 	httpProxyCmd.Flags().Bool("system-dns", false, "With -l, resolve names via the OS (e.g. /etc/resolv.conf) instead of -d")
+ 	httpProxyCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
+ 	httpProxyCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
++	httpProxyCmd.Flags().Bool("status-json", false, "Emit one-line JSON status events (connected/disconnected/error) on stdout for GUI use")
+ 	rootCmd.AddCommand(httpProxyCmd)
+ }
 diff --git a/cmd/nativetun.go b/cmd/nativetun.go
 index 840c999..0e4593e 100644
 --- a/cmd/nativetun.go

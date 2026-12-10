@@ -5,7 +5,7 @@
 | Versi PRD | 1.0 |
 | Tanggal | 9 Desember 2026 |
 | Pemilik | BlueHat |
-| Status | M0 LULUS 9 Desember 2026; M1 LULUS 9 Desember 2026 (CI hijau + integrasi proxy); M2 implementasi selesai 9 Desember 2026 — gate menunggu tes TUN nyata di mesin BlueHat (kit `docs/M2-TEST.md`) |
+| Status | M0 LULUS 9 Desember 2026; M1 LULUS 9 Desember 2026 (CI hijau + integrasi proxy); M2 implementasi selesai 9 Desember 2026 — gate menunggu tes TUN nyata di mesin BlueHat (kit `docs/M2-TEST.md`); M2.1 proxy sistem + tipe HTTP diimplementasikan 10 Desember 2026 (F18) |
 | Platform utama | Linux, CachyOS (Arch-based), Wayland, x86_64 |
 | Core | Fork `Diniboy1123/usque` (Go, MIT) |
 | Referensi UI | `GeorgeXie2333/usque-app` (Flutter, MIT) — tampilan & alur, bukan teknologinya |
@@ -122,6 +122,7 @@ Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi sa
 - Tray icon (StatusNotifier) dan notifikasi desktop; autostart opsional via `.desktop` di `~/.config/autostart`.
 - Semantik keluar (keputusan BlueHat, 9 Desember 2026): menutup jendela GUI (tombol X) hanya menutup GUI — TUN tetap jalan di daemon helper dan GUI yang dibuka lagi mengadopsi sesi itu (sinkronisasi startup). Menu tray **Keluar** bersifat absolut: putuskan TUN (stop + cleanup terverifikasi) lalu keluar dari GUI; bila cleanup gagal, GUI tetap terbuka menampilkan CleanupFailed, tidak keluar diam-diam. Menu tray **Putuskan** menghentikan TUN tanpa menutup GUI.
 - Bahasa UI: Indonesia default, Inggris tersedia.
+- Proxy sistem (F18, M2.1): checkbox di layar Proxy (dicerminkan di Home). Keselamatan sekelas journal TUN pada skala user: snapshot GNOME/KDE ditulis atomik ke `~/.config/usque-gui/system-proxy-backup.json` sebelum apply pertama; backup hanya dihapus setelah perintah restore sukses; apply gagal di tengah di-rollback; backup yang tertinggal saat GUI dibuka (sesi sebelumnya crash/kill) dipulihkan otomatis (stale-restore) kecuali state memang Connected{Proxy}. Env shell global tidak disentuh. Diagnosa F17 tetap memakai SOCKS apa pun tipe proxy terpilih.
 
 ### 6.3 Helper privileged (Rust)
 - Binary terpisah `usque-helper`, diinstall ke `/usr/lib/usque-gui/usque-helper`, dijalankan systemd sebagai root, diotorisasi polkit action `id.bluehat.usque-gui.helper` (auth_admin_keep untuk start/stop TUN).
@@ -160,6 +161,7 @@ Prinsip visual: ikuti hierarki George (hero di tengah, kartu status, navigasi sa
 | F15 | Notifikasi desktop saat connect/disconnect/error | Should |
 | F16 | Field SNI bug di Advanced Settings: domain SNI kustom untuk koneksi luar MASQUE (`--sni-address`), kosong = SNI default; wajib untuk jalur kuota aplikasi | Must |
 | F17 | Diagnosa otomatis: coba berurutan QUIC default → HTTP/2 default → HTTP/2 + SNI kandidat → QUIC + SNI kandidat (port 443/8443/4443), simpan winner (transport/port/endpoint/SNI) dan pakai untuk connect berikutnya | Must |
+| F18 | Proxy sistem (checkbox): saat tercek dan mode Proxy terhubung, arahkan proxy sistem (GNOME gsettings / KDE kioslaverc) ke proxy lokal sesuai tipe (SOCKS5 → field socks; HTTP → field http+https); snapshot nilai lama ke `system-proxy-backup.json` sebelum apply pertama, restore saat uncek/disconnect/error, dan stale-restore saat startup bila backup tertinggal dari crash. Pilihan tipe proxy SOCKS5 (default, mendukung UDP) atau HTTP CONNECT (TCP saja) via perintah core `http-proxy`; ganti tipe saat terhubung me-restart core + re-apply | Must (M2.1) |
 
 ## 8. Kebutuhan Non-Fungsional
 
@@ -275,6 +277,7 @@ Tes TUN hanya di VM CachyOS atau mesin BlueHat dengan snapshot + rollback siap; 
 | **M0 — CLI terbukti** ✅ LULUS 9 Des 2026 | Binary usque 4.2.1 di CachyOS BlueHat; `register`; tes SOCKS; tes `nativetun` manual + route endpoint; `--http2` + SNI bug setelah QUIC/SNI default terfilter | trace `warp=on` proxy **dan** TUN manual Tahap A/B, DNS+UDP lulus, route bersih setelah cleanup — semua terpenuhi |
 | **M1 — GUI proxy** | Scaffold Rust egui (glow), state machine, spawn core, status JSON patch, Home + Proxy + Settings dasar, profile DEV, CI hijau | F2, F4, F9 (proxy), F14 terbukti; laporan ukuran dev | **LULUS 9 Desember 2026:** CI Arch hijau (cargo check/clippy/test, gofmt file patch, go vet/test/build), job integrasi-proxy membuktikan register + SOCKS + trace `warp=on` dengan core terpatch, artifact dev + size-report terbit. Uji visual GUI di CachyOS BlueHat menyusul dengan persetujuannya (bukan tes TUN). |
 | **M2 — TUN helper** | Helper polkit + systemd, snapshot/journal, route endpoint + default, DNS per-link, cleanup paksa, deteksi konflik TUN generik | Tes TUN + cleanup paksa + konflik §12 hijau di VM/mesin BlueHat | **Implementasi selesai 9 Desember 2026; gate menunggu tes TUN nyata di mesin BlueHat (kit `docs/M2-TEST.md`).** Packaging systemd/polkit + skrip install/uninstall dev + kit tes tiga tahap (TUN, kill -9, konflik TUN generik) sudah disiapkan; tag `m2-tun-helper` dibuat setelah bukti tes hijau ditempel. |
+| **M2.1 — Proxy sistem + tipe HTTP** | Checkbox proxy sistem GNOME/KDE dengan snapshot/backup/stale-restore (F18); pilihan tipe SOCKS5/HTTP (`http-proxy` core + `--status-json` di patch core); trace F14 per tipe; ganti tipe saat terhubung me-restart core + re-apply | Tes unit argv apply/restore per tipe + state GUI hijau di CI; bukti mesin BlueHat: Connect Proxy → cek checkbox → web terbuka lewat WARP → uncek → web kembali normal | **Implementasi selesai 10 Desember 2026; bukti mesin BlueHat menyusul bersama gate M2.** |
 | **M3 — Paritas UI George** | Onboarding 4 langkah, Advanced settings (MTU/DNS/transport), Diagnostics + export bundle, tray, tema, bahasa | Perbandingan visual dengan screenshot George; F1, F10, F11 terbukti |
 | **M4 — Packaging** | PKGBUILD AUR (`usque-gui`), AppImage opsional, uninstall bersih, profile RELEASE + size gate | Install/uninstall bersih di VM CachyOS segar; budget §9 tercapai |
 | **M5 — Rilis 0.1.0** | Tag `v0.1.0`, GitHub Release, changelog, README instalasi + rollback | Release artifact + SHA256 terbit |
