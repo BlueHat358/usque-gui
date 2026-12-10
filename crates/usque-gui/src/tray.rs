@@ -22,6 +22,7 @@ use usque_logic::tray::TrayIconKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCmd {
     Show,
+    Connect,
     Disconnect,
     Quit,
 }
@@ -112,6 +113,15 @@ impl Tray for UsqueTray {
             StandardItem {
                 label: "Buka".into(),
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::Show)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Hubungkan".into(),
+                // Hanya relevan saat terputus/error; saat sesi aktif
+                // atau sibuk menu dinonaktifkan.
+                enabled: matches!(self.icon, TrayIconKind::Disconnected | TrayIconKind::Error),
+                activate: Box::new(|t: &mut Self| t.send(TrayCmd::Connect)),
                 ..Default::default()
             }
             .into(),

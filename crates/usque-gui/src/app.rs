@@ -526,6 +526,16 @@ impl UsqueApp {
             for cmd in cmds {
                 match cmd {
                     TrayCmd::Show => self.show_window(ctx),
+                    TrayCmd::Connect => {
+                        self.push_log("tray: Hubungkan".into());
+                        self.connect();
+                        // Bila connect terhalang (belum register, settings
+                        // tidak valid, CleanupFailed), tampilkan jendela
+                        // agar notice-nya terlihat.
+                        if self.notice.is_some() {
+                            self.show_window(ctx);
+                        }
+                    }
                     TrayCmd::Disconnect => {
                         if on_tray_disconnect(&self.state) == DisconnectAction::StartDisconnect {
                             self.push_log("tray: Putuskan".into());
@@ -572,7 +582,13 @@ impl UsqueApp {
         // Tombol X: sembunyi ke tray bila tersedia; selain itu tutup
         // proses seperti biasa (daemon helper tetap persisten).
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            match on_window_close(self.tray_available()) {
+            let action = on_window_close(self.tray_available());
+            self.push_log(format!(
+                "tombol X: close_requested, tray_available={}, aksi={action:?}, backend={:?}",
+                self.tray_available(),
+                self.backend
+            ));
+            match action {
                 WindowCloseAction::HideToTray => self.hide_window(ctx),
                 WindowCloseAction::ExitProcess => {}
             }
