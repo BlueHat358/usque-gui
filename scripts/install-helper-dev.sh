@@ -302,14 +302,11 @@ if [ "$PROMPT_POLKIT" != "1" ]; then
   fi
 fi
 
-cat <<'LANJUT'
-
-Install selesai dan helper aktif. Langkah tes berikutnya (docs/M2-TEST.md):
-  1. Jalankan GUI: usque-gui  (register WARP bila config belum ada)
-  2. Minta persetujuan sebelum tes TUN apa pun; matikan TUN/VPN lain dulu
-     (kecuali tes konflik, yang justru butuh TUN lain menyala).
-  3. Urutan tes: bash scripts/m2-test-tun.sh
-                 bash scripts/m2-test-kill9.sh
-                 bash scripts/m2-test-konflik-tun.sh
-  4. Tempel tabel bukti dari docs/M2-TEST.md ke chat.
-LANJUT
+echo ""
+echo "Install selesai: helper usque-helper terpasang dan aktif, socket $SOCKET tersedia."
+if [ "$PROMPT_POLKIT" = "1" ]; then
+  echo "polkit: mode prompt (connect/stop TUN meminta password admin)."
+else
+  echo "polkit: rule tanpa prompt terpasang untuk user '$RULE_USER'."
+fi
+echo "Uninstall bersih: sudo bash scripts/uninstall-helper-dev.sh"

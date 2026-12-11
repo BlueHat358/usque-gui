@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{
     build_account_set_args, build_attempt_socks_args, build_proxy_args, build_register_args,
+    build_register_jwt_args,
 };
 use usque_logic::tray::{
     backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_window_close, quit_may_proceed,
@@ -28,11 +29,12 @@ use usque_logic::wizard::{
 };
 use usque_logic::{
     classify_license_failure, format_bytes, format_rate, license_failure_key, license_notice,
-    parse_status_line, plan_attempts, plan_uninstall, rate_between, redact_secrets,
-    render_filtered, session_total, transition, uninstall_confirmation_text, Event, LicenseNotice,
-    LogEntry, LogFilter, LogLevel, Mode, ProxyBackend, ProxyType, RateHistory, Settings,
-    StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep,
-    WarpStatus, Winner,
+    migrate_legacy, parse_status_line, plan_attempts, plan_uninstall, profile_switch_plan,
+    rate_between, redact_secrets, render_filtered, session_total, transition,
+    uninstall_confirmation_text, validate_jwt, Account, AccountKind, Event, LicenseNotice,
+    LogEntry, LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory,
+    Settings, StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts,
+    UninstallStep, WarpStatus, Winner,
 };
 
 fn backend_labels(backends: &[ProxyBackend]) -> String {
@@ -47,6 +49,7 @@ fn backend_labels(backends: &[ProxyBackend]) -> String {
 enum Screen {
     Home,
     Proxy,
+    Accounts,
     Settings,
     Diagnostics,
     About,
@@ -54,7 +57,40 @@ enum Screen {
 
 pub struct UsqueApp {
     state: usque_logic::State,
+    /// Settings profil aktif (salinan kerja; sumber kebenaran di
+    /// `store`, disinkronkan lewat persist_active_settings).
     settings: Settings,
+    /// Akun + profil (F25).
+    store: ProfileStore,
+    /// Profil yang sedang diedit di layar Pengaturan (draft terpisah
+    /// agar connect selalu memakai profil aktif).
+    edit_profile_id: Option<String>,
+    edit_settings: Settings,
+    edit_proxy_port_text: String,
+    edit_connect_port_text: String,
+    edit_mtu_text: String,
+    // Form tambah akun.
+    new_account_name: String,
+    new_account_method: IdentityMethod,
+    new_account_license: String,
+    new_account_jwt: String,
+    new_account_import: String,
+    /// Akun yang register-nya sedang berjalan (None = tidak ada).
+    account_busy: Option<String>,
+    /// Akun tujuan register_rx yang sedang berjalan.
+    register_account_id: Option<String>,
+    rename_account: Option<(String, String)>,
+    rename_profile: Option<(String, String)>,
+    new_profile_name: String,
+    new_profile_account: Option<String>,
+    delete_account_confirm: Option<String>,
+    delete_profile_confirm: Option<String>,
+    /// Ganti profil menunggu konfirmasi putus sesi.
+    switch_pending: Option<String>,
+    /// Team token Zero Trust di wizard (sekali pakai, tidak disimpan).
+    wizard_jwt_text: String,
+    /// Nama akun pertama di wizard.
+    wizard_account_name: String,
     screen: Screen,
     mode: Mode,
     core: Option<CoreProc>,
@@ -191,17 +227,33 @@ impl Default for UsqueApp {
 
 impl UsqueApp {
     fn new_with_backend(backend: WindowBackend) -> Self {
-        let mut settings = load_settings();
+        // F25: muat store akun+profil; migrasi layout lama
+        // (config.json + settings.json) tanpa memindah file config.
+        let mut store = load_or_migrate_store();
+        let mut settings = store
+            .active_profile()
+            .map(|p| p.settings.clone())
+            .unwrap_or_default();
         // Migrasi onboarding (F21): settings lama tanpa field
         // onboarding_done dianggap selesai bila sudah registered,
         // agar user existing tidak diganggu wizard.
-        let registered = paths::warp_config_path().exists();
+        let registered = store
+            .active_account()
+            .map(|a| paths::account_config_path(a).exists())
+            .unwrap_or(false);
         let field_present = std::fs::read_to_string(paths::settings_path())
             .map(|t| t.contains("\"onboarding_done\""))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || std::fs::read_to_string(paths::profiles_path())
+                .map(|t| t.contains("\"onboarding_done\""))
+                .unwrap_or(false);
         let resolved = resolve_onboarding_done(field_present, settings.onboarding_done, registered);
         if resolved != settings.onboarding_done {
             settings.onboarding_done = resolved;
+            if let Some(p) = store.active_profile().map(|p| p.id.clone()) {
+                let _ = store.update_profile_settings(&p, settings.clone());
+            }
+            save_store(&store);
             save_settings(&settings);
         }
         let wizard_forced = matches!(
@@ -211,7 +263,9 @@ impl UsqueApp {
         let wizard_active = wizard_needed(settings.onboarding_done, registered, wizard_forced);
         // Resume persisten dengan gerbang keras ditegakkan ulang
         // (Ketentuan/Identitas) oleh resolve_resume_step.
-        let identity_ready = std::fs::read_to_string(paths::warp_config_path())
+        let identity_ready = store
+            .active_account()
+            .and_then(|a| std::fs::read_to_string(paths::account_config_path(a)).ok())
             .map(|t| config_looks_valid(&t))
             .unwrap_or(false);
         let resume_facts = WizardFacts {
@@ -231,6 +285,28 @@ impl UsqueApp {
             proxy_port_text: settings.proxy_port.to_string(),
             connect_port_text: settings.connect_port.to_string(),
             mtu_text: settings.mtu.to_string(),
+            edit_proxy_port_text: settings.proxy_port.to_string(),
+            edit_connect_port_text: settings.connect_port.to_string(),
+            edit_mtu_text: settings.mtu.to_string(),
+            edit_settings: settings.clone(),
+            edit_profile_id: store.active_profile().map(|p| p.id.clone()),
+            new_account_name: String::new(),
+            new_account_method: IdentityMethod::Free,
+            new_account_license: String::new(),
+            new_account_jwt: String::new(),
+            new_account_import: String::new(),
+            account_busy: None,
+            register_account_id: None,
+            rename_account: None,
+            rename_profile: None,
+            new_profile_name: String::new(),
+            new_profile_account: None,
+            delete_account_confirm: None,
+            delete_profile_confirm: None,
+            switch_pending: None,
+            wizard_jwt_text: String::new(),
+            wizard_account_name: "Akun utama".to_string(),
+            store,
             settings,
             screen: Screen::Home,
             mode: Mode::Proxy,
@@ -338,6 +414,35 @@ fn save_settings(settings: &Settings) {
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(text) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(paths::settings_path(), text);
+    }
+}
+
+/// Muat profiles.json; bila belum ada, migrasi dari layout lama
+/// (settings.json + config.json) lalu simpan hasil migrasi.
+fn load_or_migrate_store() -> ProfileStore {
+    if let Ok(text) = std::fs::read_to_string(paths::profiles_path()) {
+        if let Ok(store) = serde_json::from_str::<ProfileStore>(&text) {
+            return store;
+        }
+    }
+    let legacy_settings = if paths::settings_path().exists() {
+        Some(load_settings())
+    } else {
+        None
+    };
+    let legacy_config = paths::warp_config_path().exists();
+    let store = migrate_legacy(legacy_settings, legacy_config, now_unix());
+    if !store.accounts.is_empty() {
+        save_store(&store);
+    }
+    store
+}
+
+fn save_store(store: &ProfileStore) {
+    let dir = paths::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(store) {
+        let _ = std::fs::write(paths::profiles_path(), text);
     }
 }
 
@@ -470,7 +575,170 @@ impl UsqueApp {
     }
 
     fn registered(&self) -> bool {
-        paths::warp_config_path().exists()
+        self.store
+            .active_account()
+            .map(|a| paths::account_config_path(a).exists())
+            .unwrap_or(false)
+    }
+
+    /// Config core akun profil aktif; fallback path lama bila store
+    /// kosong (wizard belum membuat akun).
+    fn active_config_path(&self) -> std::path::PathBuf {
+        self.store
+            .active_account()
+            .map(paths::account_config_path)
+            .unwrap_or_else(paths::warp_config_path)
+    }
+
+    fn account_config_valid(&self, account: &Account) -> bool {
+        std::fs::read_to_string(paths::account_config_path(account))
+            .map(|t| config_looks_valid(&t))
+            .unwrap_or(false)
+    }
+
+    /// Simpan settings kerja ke profil aktif + profiles.json +
+    /// cermin settings.json (kompatibilitas rollback).
+    fn persist_active_settings(&mut self) {
+        if let Some(id) = self.store.active_profile().map(|p| p.id.clone()) {
+            let _ = self
+                .store
+                .update_profile_settings(&id, self.settings.clone());
+        }
+        save_store(&self.store);
+        save_settings(&self.settings);
+    }
+
+    fn persist_store(&mut self) {
+        save_store(&self.store);
+    }
+
+    fn session_active(&self) -> bool {
+        matches!(
+            self.state,
+            usque_logic::State::Connecting { .. }
+                | usque_logic::State::Connected { .. }
+                | usque_logic::State::Disconnecting
+                | usque_logic::State::CleanupFailed { .. }
+        ) || self.core.is_some()
+            || self.tun_session_active()
+    }
+
+    /// Minta ganti profil: langsung bila terputus; saat sesi aktif
+    /// tampilkan konfirmasi putus (switch_pending).
+    fn request_profile_switch(&mut self, profile_id: &str) {
+        if self.store.active_profile().map(|p| p.id.as_str()) == Some(profile_id) {
+            return;
+        }
+        match profile_switch_plan(self.session_active()) {
+            usque_logic::ProfileSwitchPlan::ApplyNow => self.apply_profile_switch(profile_id),
+            usque_logic::ProfileSwitchPlan::ConfirmDisconnect => {
+                self.switch_pending = Some(profile_id.to_string());
+            }
+        }
+    }
+
+    /// Terapkan profil aktif baru: settings kerja diganti settings
+    /// profil itu; sesi lama (bila ada) diputus dulu oleh pemanggil
+    /// konfirmasi.
+    fn apply_profile_switch(&mut self, profile_id: &str) {
+        // Simpan settings profil lama sebelum beralih.
+        self.persist_active_settings();
+        if let Err(e) = self.store.set_active(profile_id) {
+            self.notice = Some(e);
+            return;
+        }
+        if let Some(p) = self.store.active_profile().cloned() {
+            self.settings = p.settings.clone();
+            self.proxy_port_text = self.settings.proxy_port.to_string();
+            self.connect_port_text = self.settings.connect_port.to_string();
+            self.mtu_text = self.settings.mtu.to_string();
+            self.trace = None;
+            self.push_log(format!(
+                "profil aktif: {} (akun {})",
+                p.name,
+                self.store
+                    .active_account()
+                    .map(|a| a.name.as_str())
+                    .unwrap_or("?")
+            ));
+        }
+        self.persist_store();
+        self.sync_tray_profiles();
+    }
+
+    /// Pastikan ada akun + profil (wizard dari-nol / tombol Register
+    /// Beranda). Mengembalikan id akun aktif.
+    fn ensure_default_account_profile(&mut self) -> Option<String> {
+        if self.store.accounts.is_empty() {
+            let name = if self.wizard_account_name.trim().is_empty() {
+                "Akun utama".to_string()
+            } else {
+                self.wizard_account_name.trim().to_string()
+            };
+            match self.store.add_account(&name, AccountKind::Warp, now_unix()) {
+                Ok(acc) => {
+                    let _ = self
+                        .store
+                        .add_profile("Profil utama", &acc.id, self.settings.clone());
+                }
+                Err(e) => {
+                    self.notice = Some(e);
+                    return None;
+                }
+            }
+            self.persist_store();
+        }
+        self.store.active_account().map(|a| a.id.clone())
+    }
+
+    /// Register core ke config akun tertentu (F25). Secret (license/
+    /// JWT) hanya hidup di argumen proses sekali jalan.
+    fn start_account_register(
+        &mut self,
+        account_id: &str,
+        method: IdentityMethod,
+        secret: Option<String>,
+    ) {
+        let Some(account) = self.store.account(account_id).cloned() else {
+            self.notice = Some("Akun tidak ditemukan.".into());
+            return;
+        };
+        let config_path = paths::account_config_path(&account);
+        if let Some(parent) = config_path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                self.notice = Some(format!("Gagal membuat folder akun: {e}"));
+                return;
+            }
+            set_dir_permissions(parent);
+        }
+        let (args, kind) = match method {
+            IdentityMethod::Free => (build_register_args(), AccountKind::Warp),
+            IdentityMethod::License => {
+                self.license_pending = secret.clone();
+                (build_register_args(), AccountKind::WarpPlus)
+            }
+            IdentityMethod::ZeroTrust => (
+                build_register_jwt_args(secret.as_deref().unwrap_or("")),
+                AccountKind::ZeroTrust,
+            ),
+        };
+        if let Some(acc) = self.store.accounts.iter_mut().find(|a| a.id == account_id) {
+            acc.kind = kind;
+        }
+        self.persist_store();
+        self.account_busy = Some(account_id.to_string());
+        self.register_account_id = Some(account_id.to_string());
+        self.apply(Event::StartRegister);
+        self.register_rx = Some(run_once(
+            paths::core_binary(),
+            config_path,
+            args,
+            self.wake_ctx(),
+        ));
+        self.push_log(format!(
+            "register: menjalankan core register untuk akun {}…",
+            account.name
+        ));
     }
 
     // --- Wizard first-run (F21) ---
@@ -489,10 +757,11 @@ impl UsqueApp {
         }
     }
 
-    /// Akun tersimpan valid? (config ada + field identitas lengkap)
+    /// Akun aktif tersimpan valid? (config ada + field identitas lengkap)
     fn identity_ready(&self) -> bool {
-        std::fs::read_to_string(paths::warp_config_path())
-            .map(|t| config_looks_valid(&t))
+        self.store
+            .active_account()
+            .map(|a| self.account_config_valid(a))
             .unwrap_or(false)
     }
 
@@ -501,7 +770,7 @@ impl UsqueApp {
     fn wizard_goto(&mut self, step: WizardStep) {
         self.wizard_step = step;
         self.settings.wizard_step = step;
-        save_settings(&self.settings);
+        self.persist_active_settings();
     }
 
     /// Periksa hasil register: config valid → Ready, selain itu
@@ -516,34 +785,43 @@ impl UsqueApp {
         }
     }
 
-    /// Mulai register dari wizard (metode Gratis atau Lisensi).
+    /// Mulai register dari wizard: buat akun + profil pertama bila
+    /// store kosong, lalu register ke config akun aktif (F25).
+    /// Zero Trust adalah jalur nyata: register --jwt.
     fn wizard_start_identity(&mut self) {
+        let Some(account_id) = self.ensure_default_account_profile() else {
+            return;
+        };
         match self.identity_method {
             IdentityMethod::Free => {
                 self.license_pending = None;
                 self.identity_phase = identity_phase_on_submit();
-                self.start_register();
+                self.start_account_register(&account_id, IdentityMethod::Free, None);
             }
             IdentityMethod::License => match validate_license_key(&self.license_text) {
                 Ok(()) => {
-                    self.license_pending = Some(self.license_text.trim().to_string());
                     self.identity_phase = identity_phase_on_submit();
-                    self.start_register();
+                    let key = self.license_text.trim().to_string();
+                    self.start_account_register(&account_id, IdentityMethod::License, Some(key));
                 }
                 Err(e) => self.notice = Some(e),
             },
-            IdentityMethod::ZeroTrust => {
-                self.notice = Some(
-                    "Zero Trust belum didukung GUI ini. Pilih Register gratis atau lisensi WARP+."
-                        .into(),
-                );
-            }
+            IdentityMethod::ZeroTrust => match validate_jwt(&self.wizard_jwt_text) {
+                Ok(()) => {
+                    self.license_pending = None;
+                    self.identity_phase = identity_phase_on_submit();
+                    let jwt = self.wizard_jwt_text.trim().to_string();
+                    self.wizard_jwt_text.clear();
+                    self.start_account_register(&account_id, IdentityMethod::ZeroTrust, Some(jwt));
+                }
+                Err(e) => self.notice = Some(e),
+            },
         }
     }
 
     fn wizard_finish(&mut self) {
         self.settings.onboarding_done = true;
-        save_settings(&self.settings);
+        self.persist_active_settings();
         self.wizard_active = false;
         self.wizard_step = WizardStep::Done;
         self.push_log("wizard selesai; selamat memakai Usque".into());
@@ -615,14 +893,7 @@ impl UsqueApp {
             match out {
                 Ok(o) => {
                     let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                    for line in text
-                        .lines()
-                        .rev()
-                        .take(6)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                    {
+                    for line in text.lines() {
                         tx.send(WizardInstallMsg::Log(line.to_string()));
                     }
                     if o.status.success() {
@@ -652,7 +923,7 @@ impl UsqueApp {
         let mut keep = true;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                WizardInstallMsg::Log(line) => self.push_log(format!("install: {line}")),
+                WizardInstallMsg::Log(line) => self.push_log_debug(format!("install: {line}")),
                 WizardInstallMsg::Done(Ok(())) => {
                     keep = false;
                     if crate::helper_client::default_socket_path().exists() {
@@ -677,19 +948,10 @@ impl UsqueApp {
     }
 
     fn start_register(&mut self) {
-        let dir = paths::config_dir();
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.notice = Some(format!("Gagal membuat folder config: {e}"));
+        let Some(account_id) = self.ensure_default_account_profile() else {
             return;
-        }
-        self.apply(Event::StartRegister);
-        self.register_rx = Some(run_once(
-            paths::core_binary(),
-            paths::warp_config_path(),
-            build_register_args(),
-            self.wake_ctx(),
-        ));
-        self.push_log("register: menjalankan core register…".into());
+        };
+        self.start_account_register(&account_id, IdentityMethod::Free, None);
     }
 
     fn connect(&mut self) {
@@ -737,7 +999,7 @@ impl UsqueApp {
                 let args = build_proxy_args(&self.settings);
                 match CoreProc::spawn(
                     &paths::core_binary(),
-                    &paths::warp_config_path(),
+                    &self.active_config_path(),
                     &args,
                     self.wake_ctx(),
                 ) {
@@ -789,7 +1051,7 @@ impl UsqueApp {
         let params = StartTunParams::from_settings(
             &self.settings,
             paths::core_binary(),
-            paths::warp_config_path(),
+            self.active_config_path(),
         );
         self.apply(Event::Connect(Mode::Tun));
         let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
@@ -944,6 +1206,20 @@ impl UsqueApp {
     }
 
     /// Proses perintah tray + semantik X/Keluar (F19) tiap frame.
+    /// Sinkronkan submenu Profil tray dengan store (F25).
+    fn sync_tray_profiles(&mut self) {
+        if let Some(tray) = &mut self.tray {
+            let profiles: Vec<(String, String)> = self
+                .store
+                .profiles
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
+            let active = self.store.active_profile().map(|p| p.id.clone());
+            tray.set_profiles(profiles, active.as_deref());
+        }
+    }
+
     fn handle_tray(&mut self, ctx: &egui::Context) {
         let cmds: Vec<TrayCmd> = match &self.tray {
             Some(tray) => {
@@ -980,6 +1256,14 @@ impl UsqueApp {
                         if on_tray_disconnect(&self.state) == DisconnectAction::StartDisconnect {
                             self.push_log_debug("tray: Putuskan".into());
                             self.disconnect();
+                        }
+                    }
+                    TrayCmd::SwitchProfile(id) => {
+                        self.push_log_debug(format!("tray: ganti profil {id}"));
+                        self.request_profile_switch(&id);
+                        if self.switch_pending.is_some() {
+                            // Konfirmasi putus butuh jendela terlihat.
+                            self.show_window(ctx);
                         }
                     }
                     TrayCmd::Quit => {
@@ -1041,6 +1325,9 @@ impl UsqueApp {
         }
         let tray_title = {
             let mut title = format!("Usque — {}", self.state.label_id());
+            if let Some(p) = self.store.active_profile() {
+                title.push_str(&format!(" · {}", p.name));
+            }
             if matches!(self.state, usque_logic::State::Connected { .. })
                 && self.active_mode() == Mode::Tun
             {
@@ -1114,6 +1401,7 @@ impl UsqueApp {
             vec![self.settings.sni_bug.trim().to_string()]
         };
         let endpoint = self.settings.endpoint_v4.clone();
+        let config_path = self.active_config_path();
         let (tx, rx) = std::sync::mpsc::channel::<DiagMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
         self.diag_rx = Some(rx);
@@ -1124,7 +1412,7 @@ impl UsqueApp {
             for (i, attempt) in plan.iter().enumerate() {
                 let local_port = 11081 + i as u16;
                 tx.send(DiagMsg::Log(format!("mencoba {}", attempt.label_id())));
-                match attempt_passes(attempt, local_port) {
+                match attempt_passes(attempt, local_port, &config_path) {
                     Ok(true) => {
                         tx.send(DiagMsg::Log(format!("LULUS: {}", attempt.label_id())));
                         winner = Some(attempt.to_winner());
@@ -1281,14 +1569,7 @@ impl UsqueApp {
             match out {
                 Ok(o) => {
                     let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                    for line in text
-                        .lines()
-                        .rev()
-                        .take(8)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                    {
+                    for line in text.lines() {
                         tx.send(WizardInstallMsg::Log(line.to_string()));
                     }
                     if o.status.success() {
@@ -1343,7 +1624,7 @@ impl UsqueApp {
         let mut keep = true;
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                WizardInstallMsg::Log(line) => self.push_log(format!("uninstall: {line}")),
+                WizardInstallMsg::Log(line) => self.push_log_debug(format!("uninstall: {line}")),
                 WizardInstallMsg::Done(Ok(())) => {
                     keep = false;
                     let mut summary = String::from(
@@ -1532,6 +1813,9 @@ impl UsqueApp {
                         self.license_applying = false;
                         self.license_pending = None;
                         self.license_text.clear();
+                        self.new_account_license.clear();
+                        self.account_busy = None;
+                        self.register_account_id = None;
                         match result {
                             Ok(_) => {
                                 self.notice = Some("License key WARP+ terpasang.".into());
@@ -1559,27 +1843,42 @@ impl UsqueApp {
                     } else {
                         match result {
                             Ok(_) => {
-                                set_config_permissions();
+                                // Config akun yang baru register: 0600.
+                                let cfg = self
+                                    .register_account_id
+                                    .as_deref()
+                                    .and_then(|id| self.store.account(id))
+                                    .map(paths::account_config_path)
+                                    .unwrap_or_else(|| self.active_config_path());
+                                set_config_permissions(&cfg);
                                 self.apply(Event::RegisterOk);
                                 self.notice = Some("Akun WARP terdaftar.".into());
-                                if self.wizard_active {
-                                    self.identity_phase = identity_phase_on_submit_end();
-                                    if let Some(key) = self.license_pending.clone() {
-                                        // Pasang lisensi ke akun baru.
-                                        self.license_applying = true;
-                                        self.register_rx = Some(run_once(
-                                            paths::core_binary(),
-                                            paths::warp_config_path(),
-                                            build_account_set_args(&key),
-                                            self.wake_ctx(),
-                                        ));
-                                        self.push_log("wizard: memasang license key WARP+…".into());
-                                    } else {
+                                if let Some(key) = self.license_pending.clone() {
+                                    // Pasang lisensi ke akun yang baru
+                                    // register (wizard maupun layar Akun).
+                                    self.license_applying = true;
+                                    self.register_rx = Some(run_once(
+                                        paths::core_binary(),
+                                        cfg,
+                                        build_account_set_args(&key),
+                                        self.wake_ctx(),
+                                    ));
+                                    self.push_log("memasang license key WARP+…".into());
+                                } else {
+                                    self.account_busy = None;
+                                    self.register_account_id = None;
+                                    if self.wizard_active {
+                                        self.identity_phase = identity_phase_on_submit_end();
                                         self.wizard_reconcile_identity();
                                     }
                                 }
+                                if self.wizard_active && self.license_applying {
+                                    self.identity_phase = identity_phase_on_submit_end();
+                                }
                             }
                             Err(e) => {
+                                self.account_busy = None;
+                                self.register_account_id = None;
                                 self.apply(Event::RegisterErr(redact_secrets(&e)));
                                 if self.wizard_active {
                                     // Hasil belum pasti: tawarkan Periksa
@@ -1623,7 +1922,7 @@ impl UsqueApp {
                                 } else {
                                     self.settings.winner = Some(w);
                                 }
-                                save_settings(&self.settings);
+                                self.persist_active_settings();
                             }
                             None => {
                                 self.push_log("diagnosa: tidak ada kombinasi yang lulus".into())
@@ -2219,13 +2518,17 @@ fn draw_sparkline(ui: &mut egui::Ui, history: &RateHistory) {
     draw_series(history.up(), egui::Color32::from_rgb(52, 152, 219));
 }
 
-fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> Result<bool, String> {
+fn attempt_passes(
+    attempt: &usque_logic::Attempt,
+    local_port: u16,
+    config_path: &std::path::Path,
+) -> Result<bool, String> {
     let args = build_attempt_socks_args(attempt, local_port);
     // Thread diagnosa sinkron menunggu receiver-nya sendiri;
     // wake GUI dilakukan pengirim DiagMsg, bukan core percobaan.
     let (mut proc, rx) = CoreProc::spawn(
         &paths::core_binary(),
-        &paths::warp_config_path(),
+        &config_path.to_path_buf(),
         &args,
         None,
     )?;
@@ -2263,15 +2566,29 @@ fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> Result<boo
 }
 
 #[cfg(unix)]
-fn set_config_permissions() {
+fn set_config_permissions(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
-    let path = paths::warp_config_path();
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    let _ = std::fs::set_permissions(paths::config_dir(), std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    if let Some(parent) = path.parent() {
+        set_dir_permissions(parent);
+    }
 }
 
 #[cfg(not(unix))]
-fn set_config_permissions() {}
+fn set_config_permissions(_path: &std::path::Path) {}
+
+#[cfg(unix)]
+fn set_dir_permissions(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    // Folder accounts/ di atas folder akun juga 0700.
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn set_dir_permissions(_dir: &std::path::Path) {}
 
 impl eframe::App for UsqueApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2283,6 +2600,7 @@ impl eframe::App for UsqueApp {
             if let Some(tray) = &self.tray {
                 tray.set_wake_context(ctx.clone());
             }
+            self.sync_tray_profiles();
             self.begin_startup_sync();
             // Backup proxy sistem tertinggal dari sesi yang mati
             // sebelum restore wajib dipulihkan sekarang.
@@ -2347,6 +2665,7 @@ impl eframe::App for UsqueApp {
                 ui.separator();
                 ui.selectable_value(&mut self.screen, Screen::Home, "Beranda");
                 ui.selectable_value(&mut self.screen, Screen::Proxy, "Proxy");
+                ui.selectable_value(&mut self.screen, Screen::Accounts, "Akun & Profil");
                 ui.selectable_value(&mut self.screen, Screen::Settings, "Pengaturan");
                 ui.selectable_value(&mut self.screen, Screen::Diagnostics, "Diagnostik");
                 ui.selectable_value(&mut self.screen, Screen::About, "Tentang");
@@ -2362,6 +2681,7 @@ impl eframe::App for UsqueApp {
                 .show(ui, |ui| match self.screen {
                     Screen::Home => self.ui_home(ui),
                     Screen::Proxy => self.ui_proxy(ui),
+                    Screen::Accounts => self.ui_accounts(ui),
                     Screen::Settings => self.ui_settings(ui),
                     Screen::Diagnostics => self.ui_diagnostics(ui),
                     Screen::About => self.ui_about(ui),
@@ -2479,7 +2799,7 @@ impl UsqueApp {
                         self.wizard_finish();
                     } else if let Some(next) = next_step(self.wizard_step, &facts) {
                         if self.wizard_step == WizardStep::Settings {
-                            save_settings(&self.settings);
+                            self.persist_active_settings();
                         }
                         self.wizard_goto(next);
                     }
@@ -2594,7 +2914,7 @@ impl UsqueApp {
             .changed()
         {
             self.settings.terms_accepted = accepted;
-            save_settings(&self.settings);
+            self.persist_active_settings();
         }
         ui.label("Langkah Identitas terkunci sampai persetujuan ini dicentang.");
     }
@@ -2610,6 +2930,10 @@ impl UsqueApp {
             }
             ui.separator();
         }
+        ui.horizontal(|ui| {
+            ui.label("Nama akun:");
+            ui.text_edit_singleline(&mut self.wizard_account_name);
+        });
         ui.label("Pilih cara membuat identitas:");
         ui.radio_value(
             &mut self.identity_method,
@@ -2643,15 +2967,21 @@ impl UsqueApp {
                 });
             }
             IdentityMethod::ZeroTrust => {
-                ui.label("Enrollment Zero Trust (team token) belum didukung GUI ini. Gunakan Register gratis atau lisensi WARP+; jalur Zero Trust tidak dibuat-buat di sini.");
+                ui.label("Register perangkat ke tim Zero Trust dengan team token (JWT) dari admin tim kamu. Token hanya dipakai sekali, tidak disimpan.");
+                ui.horizontal(|ui| {
+                    ui.label("Team token (JWT):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wizard_jwt_text)
+                            .password(true)
+                            .hint_text("eyJ…"),
+                    );
+                });
             }
         }
         ui.add_space(8.0);
         match self.identity_phase {
             IdentityPhase::Idle => {
-                if self.identity_method != IdentityMethod::ZeroTrust
-                    && ui.button("Register sekarang").clicked()
-                {
+                if ui.button("Register sekarang").clicked() {
                     self.wizard_start_identity();
                 }
             }
@@ -2874,6 +3204,54 @@ impl UsqueApp {
                     ui.radio_value(&mut self.mode, Mode::Tun, "VPN (TUN)");
                 });
             });
+            ui.add_space(8.0);
+            // Pemilih profil aktif (F25): ganti profil saat sesi
+            // aktif meminta konfirmasi putus.
+            if let Some(active) = self.store.active_profile().cloned() {
+                let account_label = self
+                    .store
+                    .account(&active.account_id)
+                    .map(|a| format!("{} ({})", a.name, a.kind.label_id()))
+                    .unwrap_or_else(|| "?".to_string());
+                ui.horizontal(|ui| {
+                    ui.label("Profil:");
+                    let mut chosen = active.id.clone();
+                    egui::ComboBox::from_id_salt("profile_picker")
+                        .selected_text(&active.name)
+                        .show_ui(ui, |ui| {
+                            for p in &self.store.profiles {
+                                ui.selectable_value(&mut chosen, p.id.clone(), &p.name);
+                            }
+                        });
+                    if chosen != active.id {
+                        self.request_profile_switch(&chosen);
+                    }
+                });
+                ui.label(format!("Akun: {account_label}"));
+                if let Some(pending) = self.switch_pending.clone() {
+                    let pending_name = self
+                        .store
+                        .profile(&pending)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    ui.label(format!(
+                        "Ganti ke profil '{pending_name}' akan memutuskan sesi aktif dulu."
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Putuskan & ganti profil").clicked() {
+                            self.switch_pending = None;
+                            self.disconnect();
+                            self.apply_profile_switch(&pending);
+                            self.notice = Some(format!(
+                                "Profil aktif sekarang '{pending_name}'. Tekan Hubungkan untuk memakai profil ini."
+                            ));
+                        }
+                        if ui.button("Batal").clicked() {
+                            self.switch_pending = None;
+                        }
+                    });
+                }
+            }
             ui.add_space(12.0);
             // TUN tanpa helper (mis. user memilih Proxy di wizard lalu
             // beralih ke TUN): tawarkan install pkexec yang sama dengan
@@ -3054,7 +3432,7 @@ impl UsqueApp {
         let mut checked = self.settings.system_proxy;
         if ui.checkbox(&mut checked, "Proxy sistem").changed() {
             self.settings.system_proxy = checked;
-            save_settings(&self.settings);
+            self.persist_active_settings();
             self.sync_system_proxy();
         }
         ui.label(
@@ -3088,7 +3466,7 @@ impl UsqueApp {
                 .changed();
             if socks || http {
                 self.settings.proxy_type = proxy_type;
-                save_settings(&self.settings);
+                self.persist_active_settings();
                 // Ganti tipe saat terhubung = restart core + re-apply
                 // proxy sistem dengan field tipe baru.
                 self.restart_proxy_core();
@@ -3114,7 +3492,7 @@ impl UsqueApp {
             self.sync_numeric_settings();
             match self.settings.validate() {
                 Ok(()) => {
-                    save_settings(&self.settings);
+                    self.persist_active_settings();
                     self.notice = Some("Pengaturan proxy tersimpan.".into());
                     // Port berubah saat Connected+tercek = re-apply.
                     self.sync_system_proxy();
@@ -3126,51 +3504,542 @@ impl UsqueApp {
         self.ui_system_proxy_controls(ui);
     }
 
+    /// Layar Akun & Profil (F25): kelola banyak akun WARP dan
+    /// profil jaringan (SNI bug per profil), seperti George.
+    fn ui_accounts(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Akun & Profil");
+        ui.label(
+            "Profil memilih akun + pengaturan jaringan (SNI bug, transport, endpoint). \
+             Buat profil berbeda untuk bug host yang berbeda.",
+        );
+        ui.separator();
+        ui.strong("Akun WARP");
+        if self.store.accounts.is_empty() {
+            ui.label("Belum ada akun. Tambahkan akun di bawah atau lewat wizard.");
+        }
+        let accounts = self.store.accounts.clone();
+        for acc in &accounts {
+            let valid = self.account_config_valid(acc);
+            let users = self.store.profiles_using(&acc.id);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&acc.name);
+                ui.label(acc.kind.label_id());
+                ui.label(if valid {
+                    "✓ config valid"
+                } else {
+                    "✗ config belum valid"
+                });
+                if !users.is_empty() {
+                    ui.label(format!("dipakai: {}", users.join(", ")));
+                }
+            });
+            ui.horizontal(|ui| {
+                if self.rename_account.as_ref().map(|(id, _)| id.as_str()) == Some(acc.id.as_str())
+                {
+                    let mut text = self.rename_account.as_ref().unwrap().1.clone();
+                    ui.text_edit_singleline(&mut text);
+                    if let Some((_, t)) = &mut self.rename_account {
+                        *t = text;
+                    }
+                    if ui.button("Simpan nama").clicked() {
+                        let name = self.rename_account.take().unwrap().1;
+                        match self.store.rename_account(&acc.id, &name) {
+                            Ok(()) => {
+                                self.persist_store();
+                                self.sync_tray_profiles();
+                            }
+                            Err(e) => self.notice = Some(e),
+                        }
+                    }
+                    if ui.button("Batal").clicked() {
+                        self.rename_account = None;
+                    }
+                } else {
+                    if ui.button("Ganti nama").clicked() {
+                        self.rename_account = Some((acc.id.clone(), acc.name.clone()));
+                    }
+                    if !valid
+                        && self.account_busy.is_none()
+                        && ui.button("Register ulang").clicked()
+                    {
+                        let method = match acc.kind {
+                            AccountKind::Warp => IdentityMethod::Free,
+                            AccountKind::WarpPlus => IdentityMethod::License,
+                            AccountKind::ZeroTrust => IdentityMethod::ZeroTrust,
+                        };
+                        self.new_account_method = method;
+                        self.notice = Some(format!(
+                            "Isi data {} di form Tambah akun lalu tekan Register untuk akun ini.",
+                            acc.kind.label_id()
+                        ));
+                        self.new_account_name = acc.name.clone();
+                    }
+                    if self.delete_account_confirm.as_deref() == Some(acc.id.as_str()) {
+                        ui.label("Hapus akun ini beserta config-nya?");
+                        if ui.button("Ya, hapus").clicked() {
+                            self.delete_account_confirm = None;
+                            self.delete_account(&acc.id);
+                        }
+                        if ui.button("Batal").clicked() {
+                            self.delete_account_confirm = None;
+                        }
+                    } else if ui.button("Hapus").clicked() {
+                        if !users.is_empty() {
+                            self.notice = Some(format!(
+                                "Akun masih dipakai profil: {}. Hapus atau alihkan profil itu dulu.",
+                                users.join(", ")
+                            ));
+                        } else {
+                            self.delete_account_confirm = Some(acc.id.clone());
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.separator();
+        ui.strong("Tambah akun");
+        ui.horizontal(|ui| {
+            ui.label("Nama akun:");
+            ui.text_edit_singleline(&mut self.new_account_name);
+        });
+        ui.radio_value(
+            &mut self.new_account_method,
+            IdentityMethod::Free,
+            "Register akun WARP gratis",
+        );
+        ui.radio_value(
+            &mut self.new_account_method,
+            IdentityMethod::License,
+            "Register + license key WARP+",
+        );
+        ui.radio_value(
+            &mut self.new_account_method,
+            IdentityMethod::ZeroTrust,
+            "Cloudflare Zero Trust (team token JWT)",
+        );
+        match self.new_account_method {
+            IdentityMethod::Free => {
+                ui.label("Membuat akun perangkat WARP gratis baru.");
+            }
+            IdentityMethod::License => {
+                ui.horizontal(|ui| {
+                    ui.label("License key:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_account_license)
+                            .password(true)
+                            .hint_text("xxxxxxxx-xxxxxxxx-xxxxxxxx"),
+                    );
+                });
+            }
+            IdentityMethod::ZeroTrust => {
+                ui.horizontal(|ui| {
+                    ui.label("Team token (JWT):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_account_jwt)
+                            .password(true)
+                            .hint_text("eyJ…"),
+                    );
+                });
+                ui.label("Token hanya dipakai sekali untuk register, tidak disimpan.");
+            }
+        }
+        let busy = self.account_busy.is_some();
+        if busy {
+            ui.label("Register berjalan…");
+        } else if ui.button("Tambah & register akun").clicked() {
+            self.submit_new_account();
+        }
+        ui.add_space(6.0);
+        ui.label("Atau impor config.json WARP yang sudah ada:");
+        ui.horizontal(|ui| {
+            ui.label("Path config:");
+            ui.text_edit_singleline(&mut self.new_account_import);
+        });
+        if ui.button("Impor config sebagai akun").clicked() {
+            self.import_account_config();
+        }
+        ui.separator();
+        ui.strong("Profil jaringan");
+        let profiles = self.store.profiles.clone();
+        let active_id = self.store.active_profile().map(|p| p.id.clone());
+        for p in &profiles {
+            let is_active = active_id.as_deref() == Some(p.id.as_str());
+            let acc_name = self
+                .store
+                .account(&p.account_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "?".to_string());
+            ui.horizontal_wrapped(|ui| {
+                if is_active {
+                    ui.strong(format!("● {}", p.name));
+                } else {
+                    ui.label(format!("○ {}", p.name));
+                }
+                ui.label(format!("akun: {acc_name}"));
+                ui.label(format!(
+                    "SNI: {}",
+                    if p.settings.effective_sni().is_empty() {
+                        "default".to_string()
+                    } else {
+                        p.settings.effective_sni().to_string()
+                    }
+                ));
+            });
+            ui.horizontal(|ui| {
+                if !is_active && ui.button("Jadikan aktif").clicked() {
+                    self.request_profile_switch(&p.id);
+                }
+                if ui.button("Duplikat").clicked() {
+                    let base = format!("{} salinan", p.name);
+                    match self.store.duplicate_profile(&p.id, &base) {
+                        Ok(_) => {
+                            self.persist_store();
+                            self.sync_tray_profiles();
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                if self.rename_profile.as_ref().map(|(id, _)| id.as_str()) == Some(p.id.as_str()) {
+                    let mut text = self.rename_profile.as_ref().unwrap().1.clone();
+                    ui.text_edit_singleline(&mut text);
+                    if let Some((_, t)) = &mut self.rename_profile {
+                        *t = text;
+                    }
+                    if ui.button("Simpan nama").clicked() {
+                        let name = self.rename_profile.take().unwrap().1;
+                        match self.store.rename_profile(&p.id, &name) {
+                            Ok(()) => {
+                                self.persist_store();
+                                self.sync_tray_profiles();
+                            }
+                            Err(e) => self.notice = Some(e),
+                        }
+                    }
+                    if ui.button("Batal").clicked() {
+                        self.rename_profile = None;
+                    }
+                } else if ui.button("Ganti nama").clicked() {
+                    self.rename_profile = Some((p.id.clone(), p.name.clone()));
+                }
+                if self.delete_profile_confirm.as_deref() == Some(p.id.as_str()) {
+                    ui.label("Hapus profil ini?");
+                    if ui.button("Ya, hapus").clicked() {
+                        self.delete_profile_confirm = None;
+                        match self.store.delete_profile(&p.id) {
+                            Ok(_) => {
+                                // Settings kerja mengikuti profil aktif baru.
+                                if let Some(ap) = self.store.active_profile().cloned() {
+                                    self.settings = ap.settings.clone();
+                                    self.sync_numeric_texts();
+                                }
+                                self.persist_store();
+                                self.sync_tray_profiles();
+                            }
+                            Err(e) => self.notice = Some(e),
+                        }
+                    }
+                    if ui.button("Batal").clicked() {
+                        self.delete_profile_confirm = None;
+                    }
+                } else if ui.button("Hapus").clicked() {
+                    self.delete_profile_confirm = Some(p.id.clone());
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.separator();
+        ui.strong("Tambah profil");
+        ui.horizontal(|ui| {
+            ui.label("Nama profil:");
+            ui.text_edit_singleline(&mut self.new_profile_name);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Akun:");
+            let selected = self
+                .new_profile_account
+                .clone()
+                .or_else(|| self.store.active_account().map(|a| a.id.clone()));
+            let selected_name = selected
+                .as_deref()
+                .and_then(|id| self.store.account(id))
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| "—".to_string());
+            let mut chosen = selected.clone().unwrap_or_default();
+            egui::ComboBox::from_id_salt("new_profile_account")
+                .selected_text(selected_name)
+                .show_ui(ui, |ui| {
+                    for a in &self.store.accounts {
+                        ui.selectable_value(&mut chosen, a.id.clone(), &a.name);
+                    }
+                });
+            if !chosen.is_empty() {
+                self.new_profile_account = Some(chosen);
+            }
+        });
+        ui.label("Pengaturan awal disalin dari profil aktif; ubah sesudahnya di Pengaturan.");
+        if ui.button("Tambah profil").clicked() {
+            let account_id = self
+                .new_profile_account
+                .clone()
+                .or_else(|| self.store.active_account().map(|a| a.id.clone()));
+            match account_id {
+                Some(acc) => {
+                    self.sync_numeric_settings();
+                    match self.store.add_profile(
+                        &self.new_profile_name.clone(),
+                        &acc,
+                        self.settings.clone(),
+                    ) {
+                        Ok(p) => {
+                            self.new_profile_name.clear();
+                            self.notice = Some(format!("Profil '{}' dibuat.", p.name));
+                            self.persist_store();
+                            self.sync_tray_profiles();
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
+                }
+                None => {
+                    self.notice = Some("Belum ada akun. Tambah akun dulu.".into());
+                }
+            }
+        }
+    }
+
+    fn sync_numeric_texts(&mut self) {
+        self.proxy_port_text = self.settings.proxy_port.to_string();
+        self.connect_port_text = self.settings.connect_port.to_string();
+        self.mtu_text = self.settings.mtu.to_string();
+    }
+
+    /// Form Tambah akun: buat akun (atau pakai akun belum valid
+    /// dengan nama sama untuk register ulang), lalu register.
+    fn submit_new_account(&mut self) {
+        let secret = match self.new_account_method {
+            IdentityMethod::Free => None,
+            IdentityMethod::License => match validate_license_key(&self.new_account_license) {
+                Ok(()) => Some(self.new_account_license.trim().to_string()),
+                Err(e) => {
+                    self.notice = Some(e);
+                    return;
+                }
+            },
+            IdentityMethod::ZeroTrust => match validate_jwt(&self.new_account_jwt) {
+                Ok(()) => {
+                    let jwt = self.new_account_jwt.trim().to_string();
+                    self.new_account_jwt.clear();
+                    Some(jwt)
+                }
+                Err(e) => {
+                    self.notice = Some(e);
+                    return;
+                }
+            },
+        };
+        let kind = match self.new_account_method {
+            IdentityMethod::Free => AccountKind::Warp,
+            IdentityMethod::License => AccountKind::WarpPlus,
+            IdentityMethod::ZeroTrust => AccountKind::ZeroTrust,
+        };
+        // Register ulang: nama sama dengan akun yang config-nya
+        // belum valid → pakai akun itu, jangan buat duplikat.
+        let existing = self
+            .store
+            .accounts
+            .iter()
+            .find(|a| {
+                a.name
+                    .trim()
+                    .eq_ignore_ascii_case(self.new_account_name.trim())
+                    && !self.account_config_valid(a)
+            })
+            .map(|a| a.id.clone());
+        let account_id = match existing {
+            Some(id) => id,
+            None => match self
+                .store
+                .add_account(&self.new_account_name.clone(), kind, now_unix())
+            {
+                Ok(acc) => acc.id,
+                Err(e) => {
+                    self.notice = Some(e);
+                    return;
+                }
+            },
+        };
+        self.persist_store();
+        self.start_account_register(&account_id, self.new_account_method, secret);
+    }
+
+    /// Impor config.json existing: validasi bentuk, salin ke folder
+    /// akun baru (0600), buat profil untuknya bila belum ada profil.
+    fn import_account_config(&mut self) {
+        let src = std::path::PathBuf::from(self.new_account_import.trim());
+        let text = match std::fs::read_to_string(&src) {
+            Ok(t) => t,
+            Err(e) => {
+                self.notice = Some(format!("Config tidak bisa dibaca: {e}"));
+                return;
+            }
+        };
+        if !config_looks_valid(&text) {
+            self.notice = Some(
+                "File itu bukan config WARP yang valid (id/access_token/private_key tidak lengkap)."
+                    .into(),
+            );
+            return;
+        }
+        let name = if self.new_account_name.trim().is_empty() {
+            "Akun impor".to_string()
+        } else {
+            self.new_account_name.trim().to_string()
+        };
+        let acc = match self.store.add_account(&name, AccountKind::Warp, now_unix()) {
+            Ok(a) => a,
+            Err(e) => {
+                self.notice = Some(e);
+                return;
+            }
+        };
+        let dest = paths::account_config_path(&acc);
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            set_dir_permissions(parent);
+        }
+        match std::fs::write(&dest, &text) {
+            Ok(()) => {
+                set_config_permissions(&dest);
+                if self.store.profiles.is_empty() {
+                    let _ = self
+                        .store
+                        .add_profile("Profil utama", &acc.id, self.settings.clone());
+                }
+                self.persist_store();
+                self.sync_tray_profiles();
+                self.notice = Some(format!("Akun '{}' terimpor dan valid.", acc.name));
+            }
+            Err(e) => {
+                let _ = self.store.delete_account(&acc.id);
+                self.notice = Some(format!("Gagal menyalin config: {e}"));
+            }
+        }
+    }
+
+    /// Hapus akun + file config-nya (blokir profil dicek store).
+    fn delete_account(&mut self, id: &str) {
+        match self.store.delete_account(id) {
+            Ok(acc) => {
+                let cfg = paths::account_config_path(&acc);
+                let _ = std::fs::remove_file(&cfg);
+                if let Some(parent) = cfg.parent() {
+                    // Folder akun accounts/<id> ikut dibersihkan;
+                    // config.json root (akun utama migrasi) tidak
+                    // menghapus folder config dir.
+                    if parent != paths::config_dir() {
+                        let _ = std::fs::remove_dir_all(parent);
+                    }
+                }
+                self.persist_store();
+                self.notice = Some(format!("Akun '{}' dihapus.", acc.name));
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("Pengaturan lanjutan");
+        // Editor per profil (F25): draft terpisah dari settings
+        // kerja profil aktif agar connect tidak ikut berubah
+        // sebelum disimpan.
+        if self
+            .edit_profile_id
+            .as_deref()
+            .map(|id| self.store.profile(id).is_none())
+            .unwrap_or(true)
+        {
+            self.edit_profile_id = self.store.active_profile().map(|p| p.id.clone());
+            if let Some(p) = self.store.active_profile().cloned() {
+                self.edit_settings = p.settings;
+                self.sync_edit_texts();
+            }
+        }
+        let edit_id = self.edit_profile_id.clone().unwrap_or_default();
+        let edit_name = self
+            .store
+            .profile(&edit_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "—".to_string());
+        let is_active =
+            self.store.active_profile().map(|p| p.id.as_str()) == Some(edit_id.as_str());
+        ui.horizontal(|ui| {
+            ui.label("Profil yang diedit:");
+            let mut chosen = edit_id.clone();
+            egui::ComboBox::from_id_salt("edit_profile_picker")
+                .selected_text(&edit_name)
+                .show_ui(ui, |ui| {
+                    for p in &self.store.profiles {
+                        ui.selectable_value(&mut chosen, p.id.clone(), &p.name);
+                    }
+                });
+            if chosen != edit_id {
+                self.edit_profile_id = Some(chosen.clone());
+                if let Some(p) = self.store.profile(&chosen).cloned() {
+                    self.edit_settings = p.settings;
+                    self.sync_edit_texts();
+                }
+            }
+            if is_active {
+                ui.label("(profil aktif)");
+            }
+        });
         ui.label("Transport:");
         ui.radio_value(
-            &mut self.settings.transport,
+            &mut self.edit_settings.transport,
             Transport::Auto,
             "Otomatis (diagnosa)",
         );
         ui.radio_value(
-            &mut self.settings.transport,
+            &mut self.edit_settings.transport,
             Transport::Quic,
             "QUIC (HTTP/3)",
         );
         ui.radio_value(
-            &mut self.settings.transport,
+            &mut self.edit_settings.transport,
             Transport::Http2,
             "HTTP/2 (TCP)",
         );
         ui.horizontal(|ui| {
             ui.label("SNI bug (kosong = default):");
-            ui.text_edit_singleline(&mut self.settings.sni_bug);
+            ui.text_edit_singleline(&mut self.edit_settings.sni_bug);
         });
         ui.horizontal(|ui| {
             ui.label("Endpoint IPv4:");
-            ui.text_edit_singleline(&mut self.settings.endpoint_v4);
+            ui.text_edit_singleline(&mut self.edit_settings.endpoint_v4);
         });
         ui.horizontal(|ui| {
             ui.label("Port koneksi:");
-            ui.text_edit_singleline(&mut self.connect_port_text);
+            ui.text_edit_singleline(&mut self.edit_connect_port_text);
         });
         ui.horizontal(|ui| {
             ui.label("MTU:");
-            ui.text_edit_singleline(&mut self.mtu_text);
+            ui.text_edit_singleline(&mut self.edit_mtu_text);
         });
         ui.horizontal(|ui| {
             ui.label("DNS IPv4:");
-            ui.text_edit_singleline(&mut self.settings.dns_v4);
+            ui.text_edit_singleline(&mut self.edit_settings.dns_v4);
         });
         ui.horizontal(|ui| {
             ui.label("DNS IPv6:");
-            ui.text_edit_singleline(&mut self.settings.dns_v6);
+            ui.text_edit_singleline(&mut self.edit_settings.dns_v6);
         });
-        if let Some(w) = &self.settings.winner {
+        ui.horizontal(|ui| {
+            ui.label("Port proxy:");
+            ui.text_edit_singleline(&mut self.edit_proxy_port_text);
+        });
+        if let Some(w) = &self.edit_settings.winner {
             ui.label(format!(
-                "Winner diagnosa: {:?} port {} endpoint {} SNI {}",
+                "Winner diagnosa profil ini: {:?} port {} endpoint {} SNI {}",
                 w.transport,
                 w.connect_port,
                 w.endpoint,
@@ -3178,18 +4047,49 @@ impl UsqueApp {
             ));
         }
         if ui.button("Simpan pengaturan").clicked() {
-            self.sync_numeric_settings();
-            match self.settings.validate() {
+            self.sync_edit_numeric();
+            match self.edit_settings.validate() {
                 Ok(()) => {
-                    save_settings(&self.settings);
-                    self.notice = Some("Pengaturan tersimpan.".into());
-                    self.sync_system_proxy();
+                    let draft = self.edit_settings.clone();
+                    match self.store.update_profile_settings(&edit_id, draft.clone()) {
+                        Ok(()) => {
+                            if is_active {
+                                self.settings = draft;
+                                self.sync_numeric_texts();
+                                self.persist_active_settings();
+                            } else {
+                                self.persist_store();
+                            }
+                            self.notice =
+                                Some(format!("Pengaturan profil '{edit_name}' tersimpan."));
+                            self.sync_system_proxy();
+                        }
+                        Err(e) => self.notice = Some(e),
+                    }
                 }
                 Err(e) => self.notice = Some(e),
             }
         }
         ui.separator();
         self.ui_uninstall(ui);
+    }
+
+    fn sync_edit_texts(&mut self) {
+        self.edit_proxy_port_text = self.edit_settings.proxy_port.to_string();
+        self.edit_connect_port_text = self.edit_settings.connect_port.to_string();
+        self.edit_mtu_text = self.edit_settings.mtu.to_string();
+    }
+
+    fn sync_edit_numeric(&mut self) {
+        if let Ok(v) = self.edit_proxy_port_text.trim().parse::<u16>() {
+            self.edit_settings.proxy_port = v;
+        }
+        if let Ok(v) = self.edit_connect_port_text.trim().parse::<u16>() {
+            self.edit_settings.connect_port = v;
+        }
+        if let Ok(v) = self.edit_mtu_text.trim().parse::<u16>() {
+            self.edit_settings.mtu = v;
+        }
     }
 
     /// Uninstall bersih dari GUI (F22): konfirmasi dua langkah,
@@ -3366,6 +4266,50 @@ mod startup_sync_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn profile_switch_swaps_settings_and_persists_old() {
+        let mut app = UsqueApp {
+            store: migrate_legacy(Some(Settings::default()), true, 1),
+            ..UsqueApp::default()
+        };
+        let alt = Settings {
+            sni_bug: "vn-oc.ruangguru.com".into(),
+            ..Settings::default()
+        };
+        let p2 = app.store.add_profile("Bug OC", "akun-utama", alt).unwrap();
+        app.settings = app.store.active_profile().unwrap().settings.clone();
+        // Ubah settings profil utama, lalu ganti profil: perubahan
+        // tersimpan ke profil lama, settings kerja = profil baru.
+        app.settings.sni_bug = "io.ruangguru.com".into();
+        app.request_profile_switch(&p2.id);
+        assert_eq!(app.settings.sni_bug, "vn-oc.ruangguru.com");
+        assert_eq!(
+            app.store.profile("profil-utama").unwrap().settings.sni_bug,
+            "io.ruangguru.com"
+        );
+        assert!(app.switch_pending.is_none());
+    }
+
+    #[test]
+    fn profile_switch_while_connected_asks_confirmation() {
+        let mut app = UsqueApp {
+            store: migrate_legacy(Some(Settings::default()), true, 1),
+            ..UsqueApp::default()
+        };
+        let p2 = app
+            .store
+            .add_profile("Lain", "akun-utama", Settings::default())
+            .unwrap();
+        app.state = usque_logic::State::Connected {
+            mode: Mode::Proxy,
+            since_unix: 1,
+        };
+        app.request_profile_switch(&p2.id);
+        assert_eq!(app.switch_pending.as_deref(), Some(p2.id.as_str()));
+        // Profil aktif belum berubah sebelum konfirmasi.
+        assert_eq!(app.store.active_profile().unwrap().id, "profil-utama");
     }
 
     #[test]

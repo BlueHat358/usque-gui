@@ -18,6 +18,18 @@ pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
 }
 
+/// Store akun + profil (F25).
+pub fn profiles_path() -> PathBuf {
+    config_dir().join("profiles.json")
+}
+
+/// Config core milik akun: config_rel relatif terhadap config dir
+/// (`config.json` akun utama migrasi, `accounts/<id>/config.json`
+/// akun lain).
+pub fn account_config_path(account: &usque_logic::Account) -> PathBuf {
+    config_dir().join(&account.config_rel)
+}
+
 /// Backup snapshot proxy sistem (F18): nilai lama sebelum apply,
 /// dipakai restore termasuk stale-restore sesudah crash.
 pub fn system_proxy_backup_path() -> PathBuf {

@@ -1,16 +1,49 @@
 //! Redaksi secret untuk log/diagnostik GUI. Secret tidak pernah boleh
 //! tampil di layar, log viewer, atau bundle diagnostik (PRD §6.4).
 
-const KEYS: [&str; 4] = ["private_key", "access_token", "license", "password"];
+const KEYS: [&str; 6] = [
+    "private_key",
+    "access_token",
+    "license",
+    "password",
+    "jwt",
+    "team_token",
+];
 
 /// Ganti nilai sesudah kunci secret (bentuk JSON `"kunci": "nilai"` maupun
-/// `kunci=nilai`) dengan `<redacted>`.
+/// `kunci=nilai`) dengan `<redacted>`, plus JWT telanjang (tiga segmen
+/// base64url diawali `eyJ`) di mana pun ia muncul.
 pub fn redact_secrets(input: &str) -> String {
     let mut out = input.to_string();
     for key in KEYS {
         out = redact_key(&out, key);
     }
-    out
+    redact_bare_jwt(&out)
+}
+
+fn redact_bare_jwt(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("eyJ") {
+        let tail = &rest[start..];
+        let token_len = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let token = &tail[..token_len];
+        let parts = token.split('.').filter(|p| !p.is_empty()).count();
+        if parts == 3 && token_len >= 20 {
+            result.push_str(&rest[..start]);
+            result.push_str("<redacted>");
+            rest = &tail[token_len..];
+        } else {
+            result.push_str(&rest[..start + 3]);
+            rest = &tail[3..];
+        }
+    }
+    result.push_str(rest);
+    result
 }
 
 fn redact_key(input: &str, key: &str) -> String {
@@ -65,6 +98,16 @@ mod tests {
         let r = redact_secrets("license=XYZ-999 gagal");
         assert!(!r.contains("XYZ-999"));
         assert!(r.contains("gagal"));
+    }
+
+    #[test]
+    fn redacts_jwt_team_token() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ0ZWFtIjoiYWJjIn0.signaturepart";
+        let r = redact_secrets(&format!("register --jwt {jwt} gagal"));
+        assert!(!r.contains(jwt), "{r}");
+        assert!(r.contains("gagal"));
+        let r2 = redact_secrets(&format!("jwt={jwt}"));
+        assert!(!r2.contains(jwt), "{r2}");
     }
 
     #[test]

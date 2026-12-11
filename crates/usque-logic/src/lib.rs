@@ -5,6 +5,7 @@ pub mod core_args;
 pub mod diagnosis;
 pub mod license;
 pub mod log;
+pub mod profiles;
 pub mod redact;
 pub mod settings;
 pub mod state;
@@ -22,6 +23,10 @@ pub use license::{
     LicenseNotice,
 };
 pub use log::{render_filtered, LogEntry, LogFilter, LogLevel};
+pub use profiles::{
+    migrate_legacy, profile_switch_plan, validate_jwt, Account, AccountKind, Profile, ProfileStore,
+    ProfileSwitchPlan,
+};
 pub use redact::redact_secrets;
 pub use settings::{ProxyType, Settings, Transport, Winner};
 pub use state::{transition, Event, Mode, Stage, State};

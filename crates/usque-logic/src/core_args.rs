@@ -92,6 +92,17 @@ pub fn build_register_args() -> Vec<String> {
     vec!["register".to_string()]
 }
 
+/// Register Zero Trust dengan team token JWT (`register --jwt`).
+/// Token adalah rahasia sekali pakai: pemanggil wajib me-redact
+/// log-nya dan tidak menyimpannya sesudah register.
+pub fn build_register_jwt_args(jwt: &str) -> Vec<String> {
+    vec![
+        "register".to_string(),
+        "--jwt".to_string(),
+        jwt.trim().to_string(),
+    ]
+}
+
 /// Pasang license key WARP+ ke akun yang sudah registered
 /// (`account set <key>`; core menolak bila config belum ada).
 /// Key adalah rahasia: pemanggil wajib me-redact log-nya.

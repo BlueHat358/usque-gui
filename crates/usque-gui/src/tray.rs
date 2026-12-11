@@ -14,24 +14,29 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use ksni::blocking::{Handle, TrayMethods};
-use ksni::menu::StandardItem;
+use ksni::menu::{RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use usque_logic::tray::TrayIconKind;
 
 /// Perintah dari tray ke GUI (dieksekusi di thread GUI).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCmd {
     Show,
     ToggleShow,
     Connect,
     Disconnect,
     Quit,
+    /// Ganti profil aktif (F25) dari submenu Profil.
+    SwitchProfile(String),
 }
 
 struct UsqueTray {
     cmd_tx: Sender<TrayCmd>,
     icon: TrayIconKind,
     title: String,
+    /// Profil untuk submenu (id, nama) + indeks aktif (F25).
+    profiles: Vec<(String, String)>,
+    active_profile: usize,
     available: Arc<AtomicBool>,
     // Context egui untuk membangunkan event loop dari thread tray:
     // saat jendela minimized/hidden, timer repaint bisa berhenti,
@@ -112,7 +117,8 @@ impl Tray for UsqueTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        vec![
+        let profile_ids: Vec<String> = self.profiles.iter().map(|(id, _)| id.clone()).collect();
+        let mut items: Vec<MenuItem<Self>> = vec![
             StandardItem {
                 label: "Buka".into(),
                 activate: Box::new(|t: &mut Self| t.send(TrayCmd::Show)),
@@ -144,7 +150,36 @@ impl Tray for UsqueTray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ];
+        if !self.profiles.is_empty() {
+            items.insert(
+                1,
+                SubMenu {
+                    label: "Profil".into(),
+                    submenu: vec![RadioGroup {
+                        selected: self.active_profile,
+                        select: Box::new(move |t: &mut Self, index: usize| {
+                            if let Some(id) = profile_ids.get(index) {
+                                t.active_profile = index;
+                                t.send(TrayCmd::SwitchProfile(id.clone()));
+                            }
+                        }),
+                        options: self
+                            .profiles
+                            .iter()
+                            .map(|(_, name)| RadioItem {
+                                label: name.clone(),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items
     }
 
     fn watcher_online(&self) {
@@ -179,6 +214,8 @@ pub fn spawn_tray() -> Result<TrayHandle, String> {
         cmd_tx,
         icon: TrayIconKind::Disconnected,
         title: "Usque — Terputus".into(),
+        profiles: Vec::new(),
+        active_profile: 0,
         available: Arc::clone(&available),
         wake: Arc::clone(&wake),
     };
@@ -210,6 +247,17 @@ impl TrayHandle {
         if let Ok(mut guard) = self.wake.lock() {
             *guard = Some(ctx);
         }
+    }
+
+    /// Perbarui daftar profil submenu (F25) bila berubah.
+    pub fn set_profiles(&mut self, profiles: Vec<(String, String)>, active_id: Option<&str>) {
+        let active = active_id
+            .and_then(|id| profiles.iter().position(|(pid, _)| pid == id))
+            .unwrap_or(0);
+        self.handle.update(|t| {
+            t.profiles = profiles;
+            t.active_profile = active;
+        });
     }
 
     /// Perbarui ikon + judul bila berubah (dipanggil tiap frame GUI).
