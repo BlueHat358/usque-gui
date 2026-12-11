@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Usque GUI
+GenericName=WARP VPN Client
+Comment=Cloudflare WARP (MASQUE) client with SNI-bug profiles and Zero Trust support
+Comment[id]=Klien Cloudflare WARP (MASQUE) dengan profil SNI bug dan dukungan Zero Trust
+Exec=usque-gui
+Icon=usque-gui
+Terminal=false
+Categories=Network;VPN;
+Keywords=WARP;VPN;MASQUE;Zero Trust;Cloudflare;
+StartupWMClass=Usque

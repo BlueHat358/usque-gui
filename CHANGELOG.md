@@ -1,0 +1,70 @@
+# Changelog
+
+All notable changes to Usque GUI are documented here. The format is
+based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-11
+
+First public release. Everything below was verified on a real
+CachyOS machine on an app-quota network before release.
+
+### Added
+
+- WARP over MASQUE in two modes: Proxy (SOCKS5/HTTP, no root) and
+  TUN (system-wide incl. UDP/DNS) through a privileged helper with
+  polkit authorization, route/DNS journaling, verified cleanup and
+  crash recovery.
+- SNI-bug support: replaceable SNI with HTTP/2-over-TCP transport
+  for app-quota networks, plus automatic diagnosis that finds and
+  remembers a working endpoint/SNI/transport combination.
+- First-run wizard (six steps, resumable): intro, permissions,
+  terms, identity, settings, connection test.
+- Accounts & profiles: multiple WARP accounts (free, WARP+, Zero
+  Trust, config import) and multiple network profiles per account,
+  switchable from the home screen and the tray.
+- Zero Trust enrollment with automatic token capture through the
+  `com.cloudflare.warp://` callback handler, team-name field with a
+  "Get token" browser flow, and manual console fallback.
+- Tray integration: hide-to-tray on close, connect/disconnect/
+  stop-and-quit, profile submenu, traffic rate in the tooltip.
+- System-proxy checkbox for GNOME/KDE with clean restore.
+- Traffic indicator (TUN byte counters, sparkline, session totals)
+  and leveled diagnostics (Error/Warning/Info/Debug filters,
+  copy/export, secret redaction).
+- Clean uninstall from the GUI with an optional config wipe.
+- Packaging: AUR `PKGBUILD`, release zip with one-time helper
+  install, AppImage, desktop entries and icons.
+- One-time authorization: after the helper install, TUN
+  connect/stop needs no further password prompt.
+
+### Changed
+
+- Default transport for new users is HTTP/2 (the combination proven
+  on app-quota networks) instead of QUIC auto-detection.
+- Zero Trust profiles use the Zero Trust endpoint (162.159.197.x)
+  discovered at enrollment and try the profile SNI bug first,
+  matching the proven mobile-client behavior.
+- The window defaults to 960×680 (minimum 720×520) with centered,
+  scrollable content on every screen.
+
+### Fixed
+
+- Hide-to-tray on Wayland/KDE: the GUI runs on the X11/XWayland
+  backend and unmaps directly, and stays hidden because hidden
+  frames are event-driven instead of periodic repaints.
+- Transient core errors during connect (anycast key-pinning races)
+  no longer poison the session state machine.
+- Disconnect can no longer get stuck: helper stop is time-bounded
+  with forced cleanup, profile switches queue until disconnected,
+  and the GUI offers a force-stop escape.
+- WARP+ license rejection ("Too many connected devices") is shown
+  as a clear, dismissible notice instead of a raw API error.
+- Registering an account while connected no longer conflicts with
+  the session state machine.
+- Zero Trust enrollment tokens arriving multiple times are
+  deduplicated, and repeated core errors are summarized instead of
+  flooding the log.
+
+[0.1.0]: https://github.com/BlueHat358/usque-gui/releases/tag/v0.1.0

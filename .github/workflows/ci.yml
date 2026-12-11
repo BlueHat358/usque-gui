@@ -136,3 +136,42 @@ jobs:
           if coba http2 --http2; then echo "INTEGRASI PROXY LULUS (HTTP2)"; exit 0; fi
           echo "::error::integrasi proxy gagal di QUIC dan HTTP2 (lihat log di atas)"
           exit 1
+
+  packaging:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: Install packaging tools (pacman, Arch container)
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel git desktop-file-utils namcap
+
+      - uses: actions/checkout@v4
+
+      - name: Desktop entries + icons valid
+        run: |
+          desktop-file-validate packaging/desktop/usque-gui.desktop || { echo "::error::usque-gui.desktop tidak valid"; exit 1; }
+          sed 's|@USQUE_GUI_EXE@|/usr/bin/usque-gui|g' packaging/desktop/usque-gui-zt.desktop.in > /tmp/usque-gui-zt.desktop
+          desktop-file-validate /tmp/usque-gui-zt.desktop || { echo "::error::usque-gui-zt.desktop tidak valid"; exit 1; }
+          test -f packaging/icons/usque-gui.svg || { echo "::error::ikon SVG hilang"; exit 1; }
+          for sz in 256 128 64 48 32; do
+            test -f "packaging/icons/usque-gui-$sz.png" || { echo "::error::ikon PNG $sz hilang"; exit 1; }
+          done
+          echo "desktop + ikon OK"
+
+      - name: AUR PKGBUILD — .SRCINFO segar + namcap
+        run: |
+          useradd -m builder
+          cp -r packaging/aur /tmp/aur-check
+          chown -R builder:builder /tmp/aur-check
+          cd /tmp/aur-check
+          su builder -c 'makepkg --printsrcinfo' > /tmp/SRCINFO.generated || { echo "::error::makepkg --printsrcinfo gagal"; exit 1; }
+          if ! diff -u .SRCINFO /tmp/SRCINFO.generated > /tmp/srcinfo.diff; then
+            echo "::error::.SRCINFO tidak segar; jalankan makepkg --printsrcinfo > .SRCINFO"
+            head -40 /tmp/srcinfo.diff | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          namcap PKGBUILD > /tmp/namcap.txt 2>&1 || true
+          cat /tmp/namcap.txt
+          if grep -q 'E:' /tmp/namcap.txt; then echo "::error::namcap menemukan error PKGBUILD"; exit 1; fi
+          echo "AUR packaging OK"

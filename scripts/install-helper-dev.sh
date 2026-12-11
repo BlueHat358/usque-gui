@@ -47,6 +47,9 @@ RULE_TEMPLATE="$REPO_ROOT/packaging/polkit/49-usque-gui.rules.in"
 RULE_DEST="/etc/polkit-1/rules.d/49-usque-gui.rules"
 ZT_DESKTOP_TEMPLATE="$REPO_ROOT/packaging/desktop/usque-gui-zt.desktop.in"
 ZT_DESKTOP_DEST="/usr/share/applications/usque-gui-zt.desktop"
+DESKTOP_SRC="$REPO_ROOT/packaging/desktop/usque-gui.desktop"
+DESKTOP_DEST="/usr/share/applications/usque-gui.desktop"
+ICONS_DIR="$REPO_ROOT/packaging/icons"
 SOCKET="/run/usque-gui/helper.sock"
 JOURNAL="/var/lib/usque-gui/journal.json"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -113,6 +116,8 @@ missing=0
 [ -f "$UNIT_SRC" ] || { echo "file packaging tidak ditemukan: $UNIT_SRC"; missing=1; }
 [ -f "$POLICY_SRC" ] || { echo "file packaging tidak ditemukan: $POLICY_SRC"; missing=1; }
 [ -f "$ZT_DESKTOP_TEMPLATE" ] || { echo "file packaging tidak ditemukan: $ZT_DESKTOP_TEMPLATE"; missing=1; }
+[ -f "$DESKTOP_SRC" ] || { echo "file packaging tidak ditemukan: $DESKTOP_SRC"; missing=1; }
+[ -f "$ICONS_DIR/usque-gui.svg" ] || { echo "file packaging tidak ditemukan: $ICONS_DIR/usque-gui.svg"; missing=1; }
 if [ "$PROMPT_POLKIT" != "1" ]; then
   [ -f "$RULE_TEMPLATE" ] || { echo "template rule polkit tidak ditemukan: $RULE_TEMPLATE"; missing=1; }
 fi
@@ -146,6 +151,8 @@ FUNGSI
     symlink       -> /usr/local/bin/usque-gui -> /usr/lib/usque-gui/usque-gui
     unit systemd  -> /usr/lib/systemd/system/usque-helper.service
     policy polkit -> /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy
+    entri menu    -> /usr/share/applications/usque-gui.desktop
+    ikon          -> /usr/share/icons/hicolor/{scalable,256x256,128x128,64x64,48x48,32x32}/apps/usque-gui.*
 $RULE_EXPLAIN
   Lalu: systemctl daemon-reload + enable + restart usque-helper
   (restart memastikan binary baru yang jalan, bukan daemon lama).
@@ -242,6 +249,20 @@ fi
 mkdir -p /usr/share/applications
 install_file "$ZT_TMP" "$ZT_DESKTOP_DEST" 0644
 rm -f "$ZT_TMP"
+
+# --- entri menu + ikon (M4) -------------------------------------------------
+install_file "$DESKTOP_SRC" "$DESKTOP_DEST" 0644
+mkdir -p /usr/share/icons/hicolor/scalable/apps
+install_file "$ICONS_DIR/usque-gui.svg" /usr/share/icons/hicolor/scalable/apps/usque-gui.svg 0644
+for sz in 256 128 64 48 32; do
+  if [ -f "$ICONS_DIR/usque-gui-$sz.png" ]; then
+    mkdir -p "/usr/share/icons/hicolor/${sz}x${sz}/apps"
+    install_file "$ICONS_DIR/usque-gui-$sz.png" "/usr/share/icons/hicolor/${sz}x${sz}/apps/usque-gui.png" 0644
+  fi
+done
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi

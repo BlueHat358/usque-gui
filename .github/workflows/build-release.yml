@@ -66,12 +66,13 @@ jobs:
       - name: Package release zip (siap unduh + install sekali)
         run: |
           PKG="usque-gui-${GITHUB_REF_NAME}-linux-amd64"
-          mkdir -p "pkg/$PKG/scripts" "pkg/$PKG/packaging/systemd" "pkg/$PKG/packaging/polkit" "pkg/$PKG/packaging/desktop" "pkg/$PKG/dist"
+          mkdir -p "pkg/$PKG/scripts" "pkg/$PKG/packaging/systemd" "pkg/$PKG/packaging/polkit" "pkg/$PKG/packaging/desktop" "pkg/$PKG/packaging/icons" "pkg/$PKG/dist"
           cp dist/usque-gui dist/usque-helper dist/usque-core dist/size-report.txt dist/SHA256SUMS "pkg/$PKG/dist/"
           cp scripts/install-helper-dev.sh scripts/uninstall-helper-dev.sh "pkg/$PKG/scripts/"
           cp packaging/systemd/usque-helper.service "pkg/$PKG/packaging/systemd/"
           cp packaging/polkit/id.bluehat.usque-gui.helper.policy packaging/polkit/49-usque-gui.rules.in "pkg/$PKG/packaging/polkit/"
-          cp packaging/desktop/usque-gui-zt.desktop.in "pkg/$PKG/packaging/desktop/"
+          cp packaging/desktop/usque-gui-zt.desktop.in packaging/desktop/usque-gui.desktop "pkg/$PKG/packaging/desktop/"
+          cp packaging/icons/usque-gui.svg packaging/icons/usque-gui-*.png "pkg/$PKG/packaging/icons/"
           cat > "pkg/$PKG/BACA-DULU.txt" <<EOF
           Usque GUI ${GITHUB_REF_NAME} — cara pakai
 
@@ -85,6 +86,15 @@ jobs:
             sudo bash scripts/install-helper-dev.sh ./dist
             usque-gui
           Sesudah install, connect/stop TUN tanpa prompt password.
+          Install sistem juga memasang entri menu "Usque GUI" + ikonnya.
+
+          ENTRI MENU UNTUK MODE ZIP (tanpa install sistem):
+            mkdir -p ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps
+            cp packaging/desktop/usque-gui.desktop ~/.local/share/applications/
+            cp packaging/icons/usque-gui.svg ~/.local/share/icons/hicolor/scalable/apps/
+          Lalu ubah baris Exec di file .desktop itu menjadi path absolut
+          ke dist/usque-gui di folder ini.
+
           Uninstall bersih: dari GUI Pengaturan > Uninstall Usque,
           atau manual: sudo bash scripts/uninstall-helper-dev.sh --yes
 
@@ -93,6 +103,44 @@ jobs:
           (cd pkg && zip -r "../$PKG.zip" "$PKG")
           sha256sum "$PKG.zip" | tee "$PKG.zip.sha256"
 
+      - name: AppImage (opsional, tidak memblokir rilis)
+        continue-on-error: true
+        run: |
+          set -x
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ./appimagetool --appimage-extract >/dev/null
+          mkdir -p AppDir/usr/bin AppDir/usr/lib/usque-gui AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          cp dist/usque-gui AppDir/usr/bin/
+          cp dist/usque-helper dist/usque-core AppDir/usr/lib/usque-gui/
+          cp packaging/desktop/usque-gui.desktop AppDir/usque-gui.desktop
+          cp packaging/desktop/usque-gui.desktop AppDir/usr/share/applications/
+          cp packaging/icons/usque-gui.svg AppDir/usque-gui.svg
+          cp packaging/icons/usque-gui.svg AppDir/usr/share/icons/hicolor/scalable/apps/
+          cp packaging/icons/usque-gui-256.png AppDir/usque-gui.png
+          cat > AppDir/AppRun <<'RUN'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export USQUE_CORE="$HERE/usr/lib/usque-gui/usque-core"
+          exec "$HERE/usr/bin/usque-gui" "$@"
+          RUN
+          chmod +x AppDir/AppRun
+          ARCH=x86_64 ./squashfs-root/AppRun AppDir "usque-gui-${GITHUB_REF_NAME}-x86_64.AppImage"
+          sha256sum "usque-gui-${GITHUB_REF_NAME}-x86_64.AppImage" | tee "usque-gui-${GITHUB_REF_NAME}-x86_64.AppImage.sha256"
+
+      - name: Release notes dari CHANGELOG
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          awk -v ver="$ver" '
+            $0 ~ "^## \\[" ver "\\]" {inside=1}
+            inside && /^## \[/ && $0 !~ "^## \\[" ver "\\]" {exit}
+            inside {print}
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "Usque GUI ${GITHUB_REF_NAME}" > release-notes.md
+          fi
+          cat release-notes.md
+
       - uses: actions/upload-artifact@v4
         with:
           name: usque-gui-${{ github.ref_name }}
@@ -100,6 +148,7 @@ jobs:
             dist/
             usque-gui-${{ github.ref_name }}-linux-amd64.zip
             usque-gui-${{ github.ref_name }}-linux-amd64.zip.sha256
+            usque-gui-${{ github.ref_name }}-x86_64.AppImage*
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -107,4 +156,5 @@ jobs:
           files: |
             usque-gui-${{ github.ref_name }}-linux-amd64.zip
             usque-gui-${{ github.ref_name }}-linux-amd64.zip.sha256
-          generate_release_notes: true
+            usque-gui-${{ github.ref_name }}-x86_64.AppImage*
+          body_path: release-notes.md

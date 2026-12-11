@@ -1,75 +1,197 @@
-# Usque GUI untuk CachyOS
+# Usque GUI
 
-GUI WARP gratis (MASQUE) untuk Linux/CachyOS: core Go dari
-[Diniboy1123/usque](https://github.com/Diniboy1123/usque) (MIT),
-tampilan mengikuti [GeorgeXie2333/usque-app](https://github.com/GeorgeXie2333/usque-app) (MIT),
-ditulis ulang dalam Rust (egui, renderer glow).
+[![CI](https://github.com/BlueHat358/usque-gui/actions/workflows/ci.yml/badge.svg)](https://github.com/BlueHat358/usque-gui/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/BlueHat358/usque-gui)](https://github.com/BlueHat358/usque-gui/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Baca [PRD.md](PRD.md) dulu.** Dokumen itu adalah kontrak proyek ini:
-arsitektur, budget ukuran, gate verifikasi, dan milestone.
+*[Bahasa Indonesia](README.id.md)*
 
-## Status milestone
+A desktop GUI for Cloudflare WARP over MASQUE on Linux, built on the
+[Diniboy1123/usque](https://github.com/Diniboy1123/usque) core. It
+carries UDP inside the tunnel (unlike TCP-only Xray setups), supports
+SNI-bug endpoints for app-quota networks, multiple accounts and
+network profiles, and Zero Trust enrollment with automatic token
+capture.
 
-- **M0 — CLI terbukti: LULUS** (9 Desember 2026). Proxy dan TUN manual
-  `warp=on` di jaringan target lewat HTTP/2 + SNI bug kuota aplikasi;
-  DNS dan UDP terbukti di dalam tunnel; route bersih setelah cleanup.
-  Tag: `m0-cli-verified`.
-- **M1 — GUI proxy: LULUS** (9 Desember 2026). CI Arch hijau dan job
-  integrasi-proxy membuktikan register + SOCKS + trace `warp=on` dengan
-  core terpatch; artifact dev + size-report terbit (PRD §13).
-- **M2 — TUN helper: implementasi selesai, gate menunggu tes nyata**
-  (9 Desember 2026). Helper polkit/systemd men-spawn core `nativetun`
-  sebagai root, snapshot/journal, route endpoint + default, DNS per-link,
-  cleanup paksa, dan deteksi konflik TUN generik sudah diimplementasikan
-  beserta packaging dan kit tesnya. Gate M2 lulus setelah tes TUN nyata
-  di mesin pengguna hijau — panduan dan kriteria buktinya di
-  [docs/M2-TEST.md](docs/M2-TEST.md).
+> Usque GUI is an independent open-source client. It is not affiliated
+> with, endorsed by, or sponsored by Cloudflare. WARP and Cloudflare
+> are trademarks of Cloudflare, Inc.
 
-## Struktur
+## Features
 
-```
-crates/usque-logic/    logika murni: state machine, status/trace, settings,
-                       diagnosa otomatis, builder argumen core, redaksi secret
-crates/usque-gui/      GUI egui/glow: Beranda, Proxy, Pengaturan, Diagnostik, Tentang
-crates/usque-helper/   scaffold helper M2 (journal route/DNS, runner mockable)
-core/usque/            submodule Diniboy1123/usque (pin commit PRD)
-patches/               patch fork core (status JSON per baris + redaksi secret)
-scripts/               apply-core-patches.sh (idempotent); install/uninstall
-                       helper dev; kit tes M2 (m2-test-*.sh, lihat docs/M2-TEST.md)
-packaging/             unit systemd usque-helper + policy polkit (M2)
-docs/M2-TEST.md        panduan gate M2: tes TUN, kill -9, konflik TUN, rollback
-```
+- **Two modes**: Proxy (SOCKS5/HTTP, no root needed) and TUN
+  (system-wide, including UDP and DNS) via a privileged helper.
+- **SNI-bug profiles**: replaceable SNI + HTTP/2-over-TCP transport
+  for networks where only whitelisted SNI hosts pass, turning app
+  quota into regular traffic. Automatic diagnosis finds a working
+  endpoint/SNI/transport combination and remembers it per profile.
+- **Accounts & profiles**: multiple WARP accounts (free, WARP+,
+  Zero Trust) and multiple network profiles per account — one per
+  bug host, each with its own settings and diagnosis result.
+- **Zero Trust**: enrollment via the `com.cloudflare.warp://`
+  callback — log in in your browser and the token fills itself in.
+  ZT profiles use the Zero Trust endpoint (162.159.197.x) discovered
+  at enrollment, with the SNI bug tried first.
+- **First-run wizard**: six guided steps (intro, permissions, terms,
+  identity, settings, connection test) with resumable progress.
+- **Tray**: hide to tray on close, connect/disconnect/stop-and-quit
+  from the tray, profile switching, traffic rate in the tooltip.
+- **System proxy**: one checkbox applies the local proxy to
+  GNOME/KDE settings and restores them cleanly on disconnect.
+- **Traffic indicator**: live up/down rates and session totals in
+  TUN mode, trace latency in Proxy mode.
+- **Leveled diagnostics**: Error/Warning/Info/Debug log filters,
+  copy/export, secret redaction everywhere.
+- **Clean uninstall**: from the GUI — stops the tunnel, removes the
+  helper, unit, polkit policy and binaries; your WARP config is kept
+  unless you explicitly choose to delete it.
 
-## Build dev (lokal, bukti awal)
+## Screenshots
 
-Build resmi tetap di GitHub Actions; lokal cukup untuk verifikasi cepat:
+<!-- Screenshot placeholder: add docs/screenshot-home.png and
+     docs/screenshot-wizard.png, then replace this note. -->
+
+Screenshots will be added here. The interface follows the layout of
+[GeorgeXie2333/usque-app](https://github.com/GeorgeXie2333/usque-app):
+a home screen with connection state and profile picker, settings,
+accounts & profiles, diagnostics, and a first-run wizard.
+
+## Installation
+
+### AUR (Arch / CachyOS)
 
 ```bash
-git submodule update --init
-bash scripts/apply-core-patches.sh
-cargo test -p usque-logic -p usque-helper
-cargo check -p usque-gui
-cargo build            # profile dev PRD §9.1: tanpa kompresi
-(cd core/usque && CGO_ENABLED=0 go build -o ../../usque .)
+paru -S usque-gui   # or: yay -S usque-gui
+usque-gui
 ```
 
-GUI mencari binary core dari env `USQUE_CORE`, lalu `usque` di samping
-executable GUI, lalu PATH. Config WARP disimpan di
-`~/.config/usque-gui/config.json` (0600) dan tidak pernah ditampilkan UI.
+The package installs the GUI, the privileged helper
+(`/usr/lib/usque-gui/`), the systemd unit, polkit policy, desktop
+entries and icons. `post_install` enables the helper and renders the
+no-prompt polkit rule for the installing user.
 
-## Cara kerja proyek ini
+### Release zip
 
-- Build DEV tanpa kompresi (simbol utuh) agar error terlihat apa adanya.
-- Kompresi release (strip, LTO, dll.) hanya pada tag `v*` setelah CI hijau,
-  dengan size budget sebagai gate (lihat PRD §9).
-- Git: `main` selalu hijau, tag per milestone adalah rollback point.
-- Tes TUN di mesin pengguna wajib persetujuan dulu per tes (TUN/VPN lain
-  harus mati, kecuali tes konflik); urutan dan rollback-nya di
-  [docs/M2-TEST.md](docs/M2-TEST.md). Install dev helper:
-  `sudo bash scripts/install-helper-dev.sh ./dist`, copot dengan
-  `sudo bash scripts/uninstall-helper-dev.sh`.
+Download `usque-gui-v0.1.0-linux-amd64.zip` from
+[Releases](https://github.com/BlueHat358/usque-gui/releases), verify
+the checksum, and extract it.
 
-## Lisensi & atribusi
+Proxy mode needs no install:
 
-MIT. Core MASQUE © Diniboy1123. Referensi UI © GeorgeXie2333.
-Proyek tidak resmi, tidak berafiliasi dengan Cloudflare.
+```bash
+./dist/usque-gui
+```
+
+TUN mode installs the helper once (one sudo password; afterwards
+connect/stop needs no prompt):
+
+```bash
+sudo bash scripts/install-helper-dev.sh ./dist
+usque-gui
+```
+
+An AppImage is also attached to each release for Proxy-mode use.
+
+### Build from source
+
+Requirements: Rust, Go, git, and the usual GTK/Wayland/X11 dev
+libraries (see `.github/workflows/ci.yml` for the exact list).
+
+```bash
+git clone --recurse-submodules https://github.com/BlueHat358/usque-gui.git
+cd usque-gui
+bash scripts/apply-core-patches.sh
+cargo build --release
+(cd core/usque && CGO_ENABLED=0 go build -ldflags="-s -w" -o ../../usque-core .)
+mkdir -p dist && cp target/release/usque-gui target/release/usque-helper usque-core dist/
+./dist/usque-gui
+```
+
+## Quick start
+
+1. Launch `usque-gui`. The wizard walks you through registration,
+   mode choice, settings, and a connection test.
+2. **Proxy mode** works immediately. Enable *System proxy* if you
+   want desktop apps to use it without per-app setup.
+3. **TUN mode** asks for one graphical password prompt to install
+   the helper; after that, connect/stop is prompt-free.
+4. On an app-quota network, put your bug host in the profile's SNI
+   field (for example `vn-oc.ruangguru.com`) and run *Automatic
+   diagnosis* if the first connect fails.
+5. Create one profile per bug host under *Accounts & Profiles* and
+   switch between them from the home screen or the tray.
+6. For Zero Trust: add an account, type your team name, press
+   *Get token*, log in in the browser, approve opening Usque GUI,
+   then press *Register*.
+
+## Architecture
+
+```
+┌──────────────────────────────┐   Unix socket    ┌──────────────────┐
+│ usque-gui (Rust, egui/glow)  │ ───────────────► │ usque-helper     │
+│ never runs as root          │  polkit-guarded  │ (Rust, root)     │
+└──────────────┬───────────────┘                  └────────┬─────────┘
+               │ spawns (Proxy mode)                       │ spawns (TUN)
+               ▼                                           ▼
+        ┌────────────────────────────────────────────────────────┐
+        │ usque core (Go, Diniboy1123/usque v4.2.1 + patches)    │
+        │ MASQUE / Connect-IP over HTTP/3 QUIC or HTTP/2 TCP     │
+        └────────────────────────────────────────────────────────┘
+```
+
+- The GUI never runs as root. TUN route/DNS changes are done by the
+  helper, which validates the peer UID, accepts a closed command
+  enum, writes a recovery journal before touching routes, and
+  verifies cleanup afterwards.
+- The core is a pinned submodule with a small patch series
+  (`patches/`) adding machine-readable status events and secret
+  redaction.
+
+## Security notes
+
+- Authorization is asked once at helper install (a polkit rule for
+  the installing user on an active local session); the helper still
+  validates every request. Prefer per-action prompts? Install with
+  `--prompt-polkit` or delete
+  `/etc/polkit-1/rules.d/49-usque-gui.rules`.
+- Account configs live in `~/.config/usque-gui/` with mode `0600`
+  (directory `0700`). License keys and Zero Trust tokens are used
+  once and never stored or logged.
+- The local proxy binds `127.0.0.1` only.
+
+## FAQ
+
+**Why does the default SNI fail on my network?**
+App-quota carriers only let whitelisted SNI hosts through. Put a bug
+host your carrier allows into the profile's SNI field and use the
+HTTP/2 transport; the diagnosis tool can search combinations for
+you.
+
+**Zero Trust connects in the mobile app but not here?**
+Zero Trust uses its own endpoint range (162.159.197.x) discovered at
+enrollment. Usque GUI syncs that endpoint into the account config
+and tries your SNI bug first, then `zt-masque.cloudflareclient.com`.
+If it still fails, press *Refresh enrollment* on the account.
+
+**Closing the window does not quit?**
+By design: X hides the window to the tray and the tunnel keeps
+running. Use *Stop & Quit* in the tray to disconnect, clean up, and
+exit.
+
+**How do I uninstall?**
+Settings → *Uninstall Usque*, or
+`sudo bash scripts/uninstall-helper-dev.sh --yes`. Your WARP config
+is kept unless you opt to delete it.
+
+## Credits
+
+- [Diniboy1123/usque](https://github.com/Diniboy1123/usque) — the
+  MASQUE core this GUI drives.
+- [GeorgeXie2333/usque-app](https://github.com/GeorgeXie2333/usque-app)
+  — UI, onboarding, accounts/profiles and Zero Trust callback
+  reference.
+
+## License
+
+[MIT](LICENSE). The `core/usque` submodule keeps its own license
+(see `core/usque/LICENSE.md`).

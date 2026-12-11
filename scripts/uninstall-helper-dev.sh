@@ -26,6 +26,7 @@ UNIT="/usr/lib/systemd/system/usque-helper.service"
 POLICY="/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy"
 RULE="/etc/polkit-1/rules.d/49-usque-gui.rules"
 ZT_DESKTOP="/usr/share/applications/usque-gui-zt.desktop"
+DESKTOP="/usr/share/applications/usque-gui.desktop"
 LIBDIR="/usr/lib/usque-gui"
 GUI_LINK="/usr/local/bin/usque-gui"
 
@@ -123,6 +124,17 @@ rm -f "$POLICY" && echo "hapus: $POLICY"
 # Handler callback Zero Trust (F25/m8): file sistem dicabut; handler
 # per-user (~/.local/share/applications) milik user tidak disentuh.
 rm -f "$ZT_DESKTOP" && echo "hapus: $ZT_DESKTOP"
+# Entri menu + ikon (M4): file sistem dicabut; salinan per-user di
+# ~/.local/share tidak disentuh.
+rm -f "$DESKTOP" && echo "hapus: $DESKTOP"
+rm -f /usr/share/icons/hicolor/scalable/apps/usque-gui.svg
+for sz in 256 128 64 48 32; do
+  rm -f "/usr/share/icons/hicolor/${sz}x${sz}/apps/usque-gui.png"
+done
+echo "hapus: ikon usque-gui (hicolor scalable + 256/128/64/48/32)"
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi

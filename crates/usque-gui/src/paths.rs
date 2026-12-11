@@ -75,9 +75,11 @@ pub fn core_binary() -> PathBuf {
             }
         }
     }
-    let installed = PathBuf::from("/usr/lib/usque-gui/usque");
-    if installed.exists() {
-        return installed;
+    for installed in ["/usr/lib/usque-gui/usque", "/usr/lib/usque-gui/usque-core"] {
+        let installed = PathBuf::from(installed);
+        if installed.exists() {
+            return installed;
+        }
     }
     PathBuf::from("usque")
 }

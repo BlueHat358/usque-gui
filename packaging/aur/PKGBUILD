@@ -1,0 +1,72 @@
+# Maintainer: BlueHat <BlueHat358@users.noreply.github.com>
+pkgname=usque-gui
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Cloudflare WARP (MASQUE) GUI for Linux: SNI-bug profiles, TUN/Proxy, Zero Trust"
+arch=('x86_64')
+url="https://github.com/BlueHat358/usque-gui"
+license=('MIT')
+depends=('gtk3' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr'
+         'libxi' 'mesa' 'iproute2' 'polkit' 'systemd' 'hicolor-icon-theme')
+makedepends=('rust' 'go' 'git')
+optdepends=('nftables: firewall tooling used by some TUN setups')
+install=usque-gui.install
+source=("$pkgname-$pkgver.tar.gz::https://github.com/BlueHat358/usque-gui/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  # The Go core is a git submodule; the release tarball does not carry
+  # it, so fetch it at the pinned commit recorded in the repo.
+  git init -q
+  git remote add origin https://github.com/BlueHat358/usque-gui.git 2>/dev/null || true
+  git fetch -q --depth 1 origin "v$pkgver"
+  git checkout -q FETCH_HEAD -- .gitmodules core/usque 2>/dev/null || true
+  git submodule update --init --depth 1 core/usque
+  bash scripts/apply-core-patches.sh
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --locked
+  cd core/usque
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../usque-core .
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  cargo test --release --locked
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/usque-gui "$pkgdir/usr/bin/usque-gui"
+  install -Dm755 target/release/usque-helper "$pkgdir/usr/lib/usque-gui/usque-helper"
+  install -Dm755 usque-core "$pkgdir/usr/lib/usque-gui/usque-core"
+  ln -s usque-core "$pkgdir/usr/lib/usque-gui/usque"
+
+  install -Dm644 packaging/systemd/usque-helper.service \
+    "$pkgdir/usr/lib/systemd/system/usque-helper.service"
+  install -Dm644 packaging/polkit/id.bluehat.usque-gui.helper.policy \
+    "$pkgdir/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy"
+  install -Dm644 packaging/polkit/49-usque-gui.rules.in \
+    "$pkgdir/usr/share/usque-gui/49-usque-gui.rules.in"
+
+  install -Dm644 packaging/desktop/usque-gui.desktop \
+    "$pkgdir/usr/share/applications/usque-gui.desktop"
+  sed 's|@USQUE_GUI_EXE@|/usr/bin/usque-gui|g' \
+    packaging/desktop/usque-gui-zt.desktop.in > usque-gui-zt.desktop
+  install -Dm644 usque-gui-zt.desktop \
+    "$pkgdir/usr/share/applications/usque-gui-zt.desktop"
+
+  install -Dm644 packaging/icons/usque-gui.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/usque-gui.svg"
+  for sz in 256 128 64 48 32; do
+    install -Dm644 "packaging/icons/usque-gui-$sz.png" \
+      "$pkgdir/usr/share/icons/hicolor/${sz}x${sz}/apps/usque-gui.png"
+  done
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+}

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Usque GUI icon: original cloud + swirl mark (not a Cloudflare logo). -->
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#0d5468"/>
+  <path d="M0 56a56 56 0 0 1 56-56h144a56 56 0 0 1 56 56v85H0z" fill="#106e84"/>
+  <g fill="#ffffff">
+    <ellipse cx="87" cy="143" rx="36" ry="41"/>
+    <ellipse cx="133" cy="133" rx="41" ry="51"/>
+    <ellipse cx="174" cy="145" rx="36" ry="36"/>
+    <rect x="61" y="143" width="138" height="41"/>
+  </g>
+  <g fill="none" stroke="#0d5468" stroke-linecap="round">
+    <path d="M96 164a33 33 0 1 1 33 33" stroke-width="9"/>
+    <path d="M106 158a22 22 0 1 1 22 22" stroke-width="8"/>
+    <path d="M117 153a11 11 0 1 1 11 11" stroke-width="6"/>
+  </g>
+</svg>
