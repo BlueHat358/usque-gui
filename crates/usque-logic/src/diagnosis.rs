@@ -44,27 +44,52 @@ pub fn plan_attempts(endpoint: &str, sni_candidates: &[String]) -> Vec<Attempt> 
     plan_attempts_for(endpoint, sni_candidates, false)
 }
 
-/// SNI kandidat tambahan untuk profil Zero Trust: endpoint ZT
-/// memilih key berdasarkan SNI cloudflareaccess.com (core connect
-/// ke https://cloudflareaccess.com), jadi diagnosa profil ZT
-/// mencobanya juga selain SNI profil + default.
-pub const ZERO_TRUST_SNI: &str = "cloudflareaccess.com";
+/// SNI kandidat Zero Trust: endpoint ZT 162.159.197.x memilih
+/// tenant dari SNI khusus zt-masque.cloudflareclient.com (model
+/// George); SNI bug mendarat di tenant personal dan ditolak.
+pub const ZERO_TRUST_SNI: &str = "zt-masque.cloudflareclient.com";
 
 pub fn plan_attempts_for(
     endpoint: &str,
     sni_candidates: &[String],
     zero_trust: bool,
 ) -> Vec<Attempt> {
-    let mut candidates: Vec<String> = sni_candidates.to_vec();
-    if zero_trust
-        && !candidates
-            .iter()
-            .any(|s| s.trim().eq_ignore_ascii_case(ZERO_TRUST_SNI))
-    {
-        candidates.push(ZERO_TRUST_SNI.to_string());
+    // Urutan kandidat SNI: profil ZT mencoba SNI bug profil dulu
+    // di endpoint ZT 197.x (kombinasi terbukti George mobile —
+    // penentunya endpoint, bukan SNI; bukti lapangan 11 Desember
+    // 2026), lalu SNI khusus ZT, lalu default. Profil personal:
+    // default dulu, lalu kandidat.
+    let mut ordered_snis: Vec<String> = Vec::new();
+    for sni in sni_candidates.iter().filter(|s| !s.trim().is_empty()) {
+        let sni = sni.trim().to_string();
+        if !ordered_snis.iter().any(|s| s.eq_ignore_ascii_case(&sni)) {
+            ordered_snis.push(sni);
+        }
     }
-    let sni_candidates: &[String] = &candidates;
-    let mut plan = vec![
+    if zero_trust
+        && !ordered_snis
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(ZERO_TRUST_SNI))
+    {
+        ordered_snis.push(ZERO_TRUST_SNI.to_string());
+    }
+    let sni_attempts = |sni: &str| {
+        [
+            (Transport::Http2, 443),
+            (Transport::Http2, 8443),
+            (Transport::Quic, 443),
+            (Transport::Quic, 4443),
+        ]
+        .into_iter()
+        .map(|(transport, port)| Attempt {
+            transport,
+            connect_port: port,
+            endpoint: endpoint.to_string(),
+            sni: sni.to_string(),
+        })
+        .collect::<Vec<_>>()
+    };
+    let defaults = vec![
         Attempt {
             transport: Transport::Quic,
             connect_port: 443,
@@ -78,19 +103,16 @@ pub fn plan_attempts_for(
             sni: String::new(),
         },
     ];
-    for sni in sni_candidates.iter().filter(|s| !s.trim().is_empty()) {
-        for (transport, port) in [
-            (Transport::Http2, 443),
-            (Transport::Http2, 8443),
-            (Transport::Quic, 443),
-            (Transport::Quic, 4443),
-        ] {
-            plan.push(Attempt {
-                transport,
-                connect_port: port,
-                endpoint: endpoint.to_string(),
-                sni: sni.trim().to_string(),
-            });
+    let mut plan = Vec::new();
+    if zero_trust {
+        for sni in &ordered_snis {
+            plan.extend(sni_attempts(sni));
+        }
+        plan.extend(defaults);
+    } else {
+        plan.extend(defaults);
+        for sni in &ordered_snis {
+            plan.extend(sni_attempts(sni));
         }
     }
     plan
@@ -131,21 +153,26 @@ mod tests {
     }
 
     #[test]
-    fn plan_zero_trust_adds_cloudflareaccess_sni() {
-        let plan = plan_attempts_for("162.159.198.2", &["vn-oc.ruangguru.com".into()], true);
-        assert!(
-            plan.iter().any(|a| a.sni == ZERO_TRUST_SNI),
-            "kandidat SNI ZT harus ada: {plan:?}"
-        );
-        // SNI profil tetap dicoba sebelum SNI ZT.
+    fn plan_zero_trust_tries_bug_sni_first() {
+        let plan = plan_attempts_for("162.159.197.3", &["vn-oc.ruangguru.com".into()], true);
+        // Urutan ZT: SNI bug profil, SNI ZT, default.
+        assert_eq!(plan[0].sni, "vn-oc.ruangguru.com");
+        assert_eq!(plan[0].transport, Transport::Http2);
+        assert_eq!(plan[0].connect_port, 443);
+        assert_eq!(plan[0].endpoint, "162.159.197.3");
         let bug = plan
             .iter()
             .position(|a| a.sni == "vn-oc.ruangguru.com")
             .unwrap();
         let zt = plan.iter().position(|a| a.sni == ZERO_TRUST_SNI).unwrap();
-        assert!(bug < zt);
-        // Tanpa duplikat bila SNI profil sudah cloudflareaccess.com.
-        let plan2 = plan_attempts_for("162.159.198.2", &["cloudflareaccess.com".into()], true);
+        let default = plan.iter().position(|a| a.sni.is_empty()).unwrap();
+        assert!(bug < zt && zt < default, "{plan:?}");
+        // Tanpa duplikat bila SNI profil sudah SNI ZT.
+        let plan2 = plan_attempts_for(
+            "162.159.197.3",
+            &["zt-masque.cloudflareclient.com".into()],
+            true,
+        );
         assert_eq!(
             plan2.iter().filter(|a| a.sni == ZERO_TRUST_SNI).count(),
             4,

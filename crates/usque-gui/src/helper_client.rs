@@ -20,9 +20,10 @@ pub const SOCKET_ENV: &str = "USQUE_HELPER_SOCKET";
 /// bisa menunggu prompt manusia, jadi longgar (180 detik).
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const SHORT_TIMEOUT: Duration = Duration::from_secs(10);
-/// stop_tun di helper menunggu thread start selesai (join) sebelum
-/// cleanup, jadi balasannya bisa lama; beri batas longgar.
-const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+/// stop_tun di helper terbatas (cancel + cleanup darurat < 10
+/// detik sesudah otorisasi); 30 detik memberi margin polkit tanpa
+/// membuat GUI menunggu dua menit seperti sebelumnya.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Pesan untuk helper yang tidak terinstall/tidak berjalan. Bukan error
 /// mentah OS: pengguna diarahkan ke tombol install di GUI, skrip install

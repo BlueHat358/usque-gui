@@ -136,12 +136,41 @@ pub trait Runner: Send {
 
 pub struct SystemRunner;
 
+/// Batas eksekusi satu perintah sistem: `ip`/`resolvectl` yang
+/// menggantung tidak boleh mengunci thread start/stop selamanya
+/// (stop wajib terbatas — temuan lapangan 11 Desember 2026).
+const RUN_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl Runner for SystemRunner {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<String, String> {
-        let out = std::process::Command::new(program)
+        let mut child = std::process::Command::new(program)
             .args(args)
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| format!("gagal menjalankan {program}: {e}"))?;
+        let deadline = Instant::now() + RUN_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "{program} {} tidak selesai dalam {} detik (dibunuh)",
+                            args.join(" "),
+                            RUN_TIMEOUT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("gagal memeriksa {program}: {e}")),
+            }
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("gagal membaca output {program}: {e}"))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).to_string())
         } else {
@@ -182,6 +211,9 @@ pub struct MockState {
     pub route_has_usque0: bool,
     pub journal_path: Option<PathBuf>,
     pub journal_seen_before_apply: bool,
+    /// Simulasi `ip link show usque0` lambat: thread start tertahan
+    /// di runner (uji stop paksa terbatas).
+    pub link_show_delay: Option<Duration>,
 }
 
 impl MockState {
@@ -201,6 +233,7 @@ impl MockState {
             route_has_usque0: false,
             journal_path: None,
             journal_seen_before_apply: false,
+            link_show_delay: None,
         }
     }
 }
@@ -225,6 +258,17 @@ impl MockRunner {
 impl Runner for MockRunner {
     fn run(&mut self, program: &str, args: &[&str]) -> Result<String, String> {
         let line = format!("{program} {}", args.join(" "));
+        // Simulasi perintah lambat: tidur SEBELUM mengunci state
+        // agar lock runner engine tetap tertahan seperti perintah
+        // sistem yang menggantung.
+        let delay = if line == "ip link show usque0" {
+            self.state.lock().unwrap().link_show_delay
+        } else {
+            None
+        };
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
         let mut st = self.state.lock().unwrap();
         st.calls.push(line.clone());
         if line.contains("route replace") {
@@ -868,6 +912,9 @@ pub enum MockCoreBehavior {
     RepeatedError(String, u32),
     /// Langsung keluar.
     DieImmediately,
+    /// Tidak pernah connected dan mengabaikan SIGTERM (hanya
+    /// SIGKILL yang menghentikan) — uji stop paksa terbatas.
+    IgnoreTerminate,
 }
 
 pub struct MockCoreSpawner {
@@ -892,6 +939,7 @@ struct MockCoreHandle {
     kill_switch: Arc<AtomicBool>,
     terminated: bool,
     killed: bool,
+    ignore_terminate: bool,
 }
 
 impl CoreHandle for MockCoreHandle {
@@ -901,7 +949,7 @@ impl CoreHandle for MockCoreHandle {
     fn try_wait(&mut self) -> Option<String> {
         if self.killed {
             Some("core keluar: signal 9 (mock)".into())
-        } else if self.terminated {
+        } else if self.terminated && !self.ignore_terminate {
             Some("core keluar: signal 15 (mock)".into())
         } else if self.kill_switch.load(Ordering::SeqCst) {
             Some("core keluar: exit 1 (mock)".into())
@@ -944,12 +992,14 @@ impl CoreSpawner for MockCoreSpawner {
             MockCoreBehavior::DieImmediately => {
                 self.kill_switch.store(true, Ordering::SeqCst);
             }
+            MockCoreBehavior::IgnoreTerminate => {}
         }
         Ok(Box::new(MockCoreHandle {
             rx,
             kill_switch: Arc::clone(&self.kill_switch),
             terminated: false,
             killed: false,
+            ignore_terminate: matches!(self.behavior, MockCoreBehavior::IgnoreTerminate),
         }))
     }
 }
@@ -1144,6 +1194,9 @@ pub struct EngineConfig {
     pub connect_timeout: Duration,
     pub poll_interval: Duration,
     pub kill_grace: Duration,
+    /// Batas stop menunggu thread start selesai sebelum cleanup
+    /// darurat journal dijalankan (stop total terbatas 10 dtk).
+    pub stop_wait: Duration,
 }
 
 impl Default for EngineConfig {
@@ -1152,6 +1205,7 @@ impl Default for EngineConfig {
             connect_timeout: Duration::from_secs(60),
             poll_interval: Duration::from_millis(100),
             kill_grace: Duration::from_secs(3),
+            stop_wait: Duration::from_secs(4),
         }
     }
 }
@@ -1163,6 +1217,7 @@ impl EngineConfig {
             connect_timeout: Duration::from_millis(300),
             poll_interval: Duration::from_millis(5),
             kill_grace: Duration::from_millis(50),
+            stop_wait: Duration::from_millis(200),
         }
     }
 }
@@ -1178,14 +1233,22 @@ pub struct StatusSnapshot {
 }
 
 pub struct Engine {
-    runner: Box<dyn Runner>,
+    /// Runner bersama: cleanup darurat stop (Daemon) harus bisa
+    /// menjalankan plan cleanup tanpa menunggu lock engine yang
+    /// dipegang thread start.
+    runner: Arc<Mutex<Box<dyn Runner>>>,
     spawner: Box<dyn CoreSpawner>,
     journal_path: PathBuf,
     config: EngineConfig,
     state: State,
     stage: String,
-    core: Option<Box<dyn CoreHandle>>,
+    /// Handle core bersama: dipasang segera sesudah spawn agar
+    /// cleanup darurat bisa terminate/kill core walau thread start
+    /// masih tertahan.
+    core: Arc<Mutex<Option<Box<dyn CoreHandle>>>>,
     journal: Option<Journal>,
+    /// Cermin journal untuk cleanup darurat Daemon.
+    journal_shared: Arc<Mutex<Option<Journal>>>,
     last_message: String,
     shared: Arc<Mutex<StatusSnapshot>>,
     /// Pembatalan start yang sedang berjalan: stop_tun saat
@@ -1203,14 +1266,15 @@ impl Engine {
         config: EngineConfig,
     ) -> Engine {
         Engine {
-            runner,
+            runner: Arc::new(Mutex::new(runner)),
             spawner,
             journal_path,
             config,
             state: State::Disconnected,
             stage: "disconnected".into(),
-            core: None,
+            core: Arc::new(Mutex::new(None)),
             journal: None,
+            journal_shared: Arc::new(Mutex::new(None)),
             last_message: "helper siap".into(),
             shared: Arc::new(Mutex::new(StatusSnapshot {
                 state: State::Disconnected,
@@ -1220,6 +1284,46 @@ impl Engine {
             cancel: Arc::new(AtomicBool::new(false)),
             log: Vec::new(),
         }
+    }
+
+    /// Jalankan perintah sistem lewat runner bersama (lock singkat
+    /// per perintah; perintah sistem sendiri terbatas RUN_TIMEOUT).
+    fn run_cmd(&self, program: &str, args: &[&str]) -> Result<String, String> {
+        self.runner.lock().unwrap().run(program, args)
+    }
+
+    fn set_journal(&mut self, journal: Option<Journal>) {
+        self.journal = journal.clone();
+        *self.journal_shared.lock().unwrap() = journal;
+    }
+
+    fn sync_journal_shared(&self) {
+        *self.journal_shared.lock().unwrap() = self.journal.clone();
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Handle-handle bersama untuk cleanup darurat Daemon.
+    pub fn runner_handle(&self) -> Arc<Mutex<Box<dyn Runner>>> {
+        Arc::clone(&self.runner)
+    }
+
+    pub fn core_handle(&self) -> Arc<Mutex<Option<Box<dyn CoreHandle>>>> {
+        Arc::clone(&self.core)
+    }
+
+    pub fn journal_handle(&self) -> Arc<Mutex<Option<Journal>>> {
+        Arc::clone(&self.journal_shared)
+    }
+
+    pub fn journal_path(&self) -> PathBuf {
+        self.journal_path.clone()
+    }
+
+    pub fn config(&self) -> EngineConfig {
+        self.config.clone()
     }
 
     pub fn state(&self) -> &State {
@@ -1293,6 +1397,27 @@ impl Engine {
         }
     }
 
+    /// Start dibatalkan stop_tun: cleanup lalu Disconnected (bukan
+    /// Error) — pembatalan adalah hasil stop yang sah, dan thread
+    /// start yang terlambat sesudah cleanup darurat Daemon tidak
+    /// boleh menghidupkan TUN lagi.
+    fn fail_cancelled(&mut self, message: String) -> Response {
+        let cleaned = self.cleanup_internal();
+        if cleaned {
+            self.state = State::Disconnected;
+            let msg = format!("{message}; TUN berhenti, route/DNS dipulihkan");
+            self.set_progress("disconnected", msg.clone());
+            Response::new(false, &self.state, "dibatalkan", msg)
+        } else {
+            self.state = State::CleanupFailed {
+                stage: "dibatalkan".to_string(),
+            };
+            let msg = format!("{message} (cleanup juga gagal; journal dipertahankan)");
+            self.set_progress("dibatalkan", msg.clone());
+            Response::new(false, &self.state, "dibatalkan", msg)
+        }
+    }
+
     /// Urutan StartTun persis kontrak: konflik → snapshot → journal →
     /// spawn+wait → apply → verifikasi.
     pub fn start(&mut self, req: &ValidatedStart, owner_uid: u32) -> Response {
@@ -1315,17 +1440,22 @@ impl Engine {
                 );
             }
         }
-        self.cancel.store(false, Ordering::SeqCst);
+        // Flag cancel TIDAK direset di sini: Daemon meresetnya
+        // sebelum polkit. Reset di sini akan menimpa stop_tun yang
+        // tiba selagi handler masih di tahap polkit.
         self.state = State::Starting;
+        if self.cancelled() {
+            return self.fail_cancelled("start dibatalkan oleh stop_tun".into());
+        }
         self.set_progress("konflik", "memeriksa konflik TUN…");
 
         // (a) Deteksi konflik generik.
-        if self.runner.run("ip", &["link", "show", IFACE]).is_ok() {
+        if self.run_cmd("ip", &["link", "show", IFACE]).is_ok() {
             return self.fail_conflict(format!(
                 "interface {IFACE} sudah ada — TUN lain mungkin masih aktif; matikan dulu"
             ));
         }
-        let link_out = match self.runner.run("ip", &["-d", "-o", "link", "show"]) {
+        let link_out = match self.run_cmd("ip", &["-d", "-o", "link", "show"]) {
             Ok(o) => o,
             Err(e) => return self.fail("konflik", format!("gagal membaca daftar interface: {e}")),
         };
@@ -1338,12 +1468,12 @@ impl Engine {
             }
         }
         let endpoint_str = req.endpoint.to_string();
-        let get_out = match self.runner.run("ip", &["route", "get", &endpoint_str]) {
+        let get_out = match self.run_cmd("ip", &["route", "get", &endpoint_str]) {
             Ok(o) => o,
             Err(e) => return self.fail("snapshot", format!("gagal route get endpoint: {e}")),
         };
         let (_gw, phys_dev) = parse_route_get(&get_out);
-        let route_out = match self.runner.run("ip", &["route"]) {
+        let route_out = match self.run_cmd("ip", &["route"]) {
             Ok(o) => o,
             Err(e) => return self.fail("snapshot", format!("gagal membaca route: {e}")),
         };
@@ -1357,7 +1487,11 @@ impl Engine {
 
         // (b) Snapshot.
         self.set_progress("snapshot", "mengambil snapshot route/DNS…");
-        let snapshot = match take_snapshot(&mut *self.runner, &endpoint_str) {
+        let snapshot_result = {
+            let mut runner = self.runner.lock().unwrap();
+            take_snapshot(&mut **runner, &endpoint_str)
+        };
+        let snapshot = match snapshot_result {
             Ok(s) => s,
             Err(e) => return self.fail("snapshot", format!("gagal snapshot: {e}")),
         };
@@ -1385,12 +1519,12 @@ impl Engine {
         if let Err(e) = write_journal_atomic(&self.journal_path, &journal) {
             return self.fail("journal", format!("gagal menulis journal: {e}"));
         }
-        self.journal = Some(journal);
+        self.set_journal(Some(journal));
 
         // (d) Spawn core, tunggu iface + event connected.
         self.set_progress("spawn", "menunggu core connected…");
         let args = build_core_args(req);
-        let mut core = match self.spawner.spawn(&req.core_path, &args) {
+        let core = match self.spawner.spawn(&req.core_path, &args) {
             Ok(c) => c,
             Err(e) => return self.fail("core", format!("gagal spawn core: {e}")),
         };
@@ -1398,6 +1532,11 @@ impl Engine {
             j.core_pid = core.pid();
             let _ = write_journal_atomic(&self.journal_path, j);
         }
+        self.sync_journal_shared();
+        // Core dipasang ke handle bersama SEGERA: cleanup darurat
+        // stop bisa terminate/kill core ini walau thread start
+        // masih tertahan di spawn-wait.
+        *self.core.lock().unwrap() = Some(core);
         let deadline = Instant::now() + self.config.connect_timeout;
         let mut iface_ready = false;
         let mut connected = false;
@@ -1419,12 +1558,27 @@ impl Engine {
                     "start dibatalkan oleh stop_tun".to_string(),
                 ));
             }
-            if !iface_ready && self.runner.run("ip", &["link", "show", IFACE]).is_ok() {
+            if !iface_ready && self.run_cmd("ip", &["link", "show", IFACE]).is_ok() {
                 iface_ready = true;
             }
-            // Kuras event yang tersedia.
+            // Kuras event yang tersedia (lock core singkat per
+            // iterasi agar cleanup darurat bisa mengakses core).
+            let (events, wait_desc) = {
+                let mut guard = self.core.lock().unwrap();
+                match guard.as_mut() {
+                    Some(c) => {
+                        let mut evs = Vec::new();
+                        while let Ok(ev) = c.events().try_recv() {
+                            evs.push(ev);
+                        }
+                        let desc = c.try_wait();
+                        (evs, desc)
+                    }
+                    None => (Vec::new(), Some("core handle hilang".to_string())),
+                }
+            };
             let mut exited: Option<String> = None;
-            while let Ok(ev) = core.events().try_recv() {
+            for ev in events {
                 match ev {
                     CoreEvent::Connected => connected = true,
                     CoreEvent::Error(m) => {
@@ -1453,7 +1607,7 @@ impl Engine {
             if let Some(m) = exited {
                 break Err(("core".to_string(), format!("core keluar: {m}")));
             }
-            if let Some(desc) = core.try_wait() {
+            if let Some(desc) = wait_desc {
                 break Err(("core".to_string(), desc));
             }
             if iface_ready && connected {
@@ -1477,17 +1631,27 @@ impl Engine {
             }
             std::thread::sleep(self.config.poll_interval);
         };
-        self.core = Some(core);
         if let Err((stage, msg)) = wait_result {
+            if stage == "dibatalkan" {
+                return self.fail_cancelled(msg);
+            }
             return self.fail(&stage, msg);
         }
 
-        // (e) Apply.
+        // (e) Apply. Cancel diperiksa sebelum SETIAP perintah:
+        // thread start yang terlambat sesudah cleanup darurat stop
+        // tidak boleh memasang route lagi.
+        if self.cancelled() {
+            return self.fail_cancelled("start dibatalkan oleh stop_tun".into());
+        }
         self.set_progress("apply", "memasang route/DNS…");
         let plan = plan_apply(self.journal.as_ref().unwrap(), &dns_strings);
         for (program, args) in &plan {
+            if self.cancelled() {
+                return self.fail_cancelled("start dibatalkan oleh stop_tun".into());
+            }
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            if let Err(e) = self.runner.run(program, &refs) {
+            if let Err(e) = self.run_cmd(program, &refs) {
                 return self.fail(
                     "apply",
                     format!("gagal apply {program} {}: {e}", args.join(" ")),
@@ -1497,11 +1661,15 @@ impl Engine {
                 j.applied.push(format!("{program} {}", args.join(" ")));
                 let _ = write_journal_atomic(&self.journal_path, j);
             }
+            self.sync_journal_shared();
         }
 
         // (f) Verifikasi default route benar-benar lewat TUN.
+        if self.cancelled() {
+            return self.fail_cancelled("start dibatalkan oleh stop_tun".into());
+        }
         self.set_progress("verifikasi", "memverifikasi route lewat TUN…");
-        match self.runner.run("ip", &["route", "get", "1.1.1.1"]) {
+        match self.run_cmd("ip", &["route", "get", "1.1.1.1"]) {
             Ok(out) if out.contains(&format!("dev {IFACE}")) => {}
             Ok(out) => {
                 return self.fail(
@@ -1510,6 +1678,9 @@ impl Engine {
                 )
             }
             Err(e) => return self.fail("verifikasi", format!("gagal verifikasi route: {e}")),
+        }
+        if self.cancelled() {
+            return self.fail_cancelled("start dibatalkan oleh stop_tun".into());
         }
 
         self.state = State::Connected;
@@ -1563,10 +1734,13 @@ impl Engine {
     /// `dev usque0` tersisa) — hanya saat itu journal dihapus.
     fn cleanup_internal(&mut self) -> bool {
         if let Some(journal) = self.journal.clone() {
-            let notes = execute_plan_idempotent(&mut *self.runner, &plan_cleanup(&journal));
+            let notes = {
+                let mut runner = self.runner.lock().unwrap();
+                execute_plan_idempotent(&mut **runner, &plan_cleanup(&journal))
+            };
             self.log.extend(notes);
         }
-        if let Some(mut core) = self.core.take() {
+        if let Some(mut core) = self.core.lock().unwrap().take() {
             core.terminate();
             let deadline = Instant::now() + self.config.kill_grace;
             while core.try_wait().is_none() && Instant::now() < deadline {
@@ -1582,20 +1756,18 @@ impl Engine {
         }
         // Verifikasi tidak ada route lewat usque0 tersisa.
         let clean_v4 = self
-            .runner
-            .run("ip", &["route"])
+            .run_cmd("ip", &["route"])
             .map(|o| !o.contains(&format!("dev {IFACE}")))
             .unwrap_or(false);
         let clean_v6 = self
-            .runner
-            .run("ip", &["-6", "route"])
+            .run_cmd("ip", &["-6", "route"])
             .map(|o| !o.contains(&format!("dev {IFACE}")))
             .unwrap_or(true);
         if clean_v4 && clean_v6 {
             if self.journal_path.exists() {
                 let _ = std::fs::remove_file(&self.journal_path);
             }
-            self.journal = None;
+            self.set_journal(None);
             true
         } else {
             self.log.push(format!(
@@ -1612,20 +1784,23 @@ impl Engine {
         if self.state != State::Connected {
             return false;
         }
-        let dead = match &mut self.core {
-            Some(core) => {
-                let mut desc = core.try_wait();
-                if desc.is_none() {
-                    while let Ok(ev) = core.events().try_recv() {
-                        match ev {
-                            CoreEvent::Exited(m) | CoreEvent::Error(m) => desc = Some(m),
-                            _ => {}
+        let dead = {
+            let mut guard = self.core.lock().unwrap();
+            match guard.as_mut() {
+                Some(core) => {
+                    let mut desc = core.try_wait();
+                    if desc.is_none() {
+                        while let Ok(ev) = core.events().try_recv() {
+                            match ev {
+                                CoreEvent::Exited(m) | CoreEvent::Error(m) => desc = Some(m),
+                                _ => {}
+                            }
                         }
                     }
+                    desc
                 }
-                desc
+                None => Some("core handle hilang".into()),
             }
-            None => Some("core handle hilang".into()),
         };
         match dead {
             Some(desc) => {
@@ -1679,8 +1854,8 @@ impl Engine {
         };
         match Journal::from_json(&text) {
             Ok(journal) => {
-                self.journal = Some(journal);
-                self.core = None;
+                self.set_journal(Some(journal));
+                *self.core.lock().unwrap() = None;
                 if self.cleanup_internal() {
                     self.state = State::Disconnected;
                     let msg =
@@ -1741,12 +1916,26 @@ pub struct Daemon {
     shared: Arc<Mutex<StatusSnapshot>>,
     start_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     cancel: Arc<AtomicBool>,
+    /// Handle bersama untuk cleanup darurat stop: stop tidak boleh
+    /// menunggu join thread start tanpa batas (temuan m9).
+    runner: Arc<Mutex<Box<dyn Runner>>>,
+    core: Arc<Mutex<Option<Box<dyn CoreHandle>>>>,
+    journal_shared: Arc<Mutex<Option<Journal>>>,
+    journal_path: PathBuf,
+    stop_wait: Duration,
+    kill_grace: Duration,
+    poll_interval: Duration,
 }
 
 impl Daemon {
     pub fn new(engine: Engine, access: AccessControl, polkit: Box<dyn PolkitChecker>) -> Daemon {
         let shared = engine.shared_status();
         let cancel = engine.cancel_handle();
+        let runner = engine.runner_handle();
+        let core = engine.core_handle();
+        let journal_shared = engine.journal_handle();
+        let journal_path = engine.journal_path();
+        let config = engine.config();
         Daemon {
             engine: Arc::new(Mutex::new(engine)),
             access: Arc::new(Mutex::new(access)),
@@ -1754,6 +1943,13 @@ impl Daemon {
             shared,
             start_thread: Arc::new(Mutex::new(None)),
             cancel,
+            runner,
+            core,
+            journal_shared,
+            journal_path,
+            stop_wait: config.stop_wait,
+            kill_grace: config.kill_grace,
+            poll_interval: config.poll_interval,
         }
     }
 
@@ -1804,6 +2000,156 @@ impl Daemon {
         }
     }
 
+    /// Tunggu thread start selesai dengan batas: true bila selesai
+    /// (handle di-join), false bila melewati batas (handle tetap
+    /// di slot; thread terlambat wajib memeriksa cancel sebelum
+    /// apply apa pun).
+    fn wait_start_done_timeout(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let slot = self.start_thread.lock().unwrap();
+                match slot.as_ref() {
+                    None => return true,
+                    Some(h) if h.is_finished() => {}
+                    Some(_) => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if self
+                .start_thread
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|h| h.is_finished())
+                .unwrap_or(true)
+            {
+                self.wait_start_done();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Cleanup darurat stop: thread start melewati batas tunggu.
+    /// Bunuh core (SIGTERM, grace, SIGKILL), jalankan plan cleanup
+    /// journal, verifikasi route bersih — semua terbatas deadline
+    /// agar stop total < 10 detik. Thread start yang terlambat
+    /// memeriksa cancel sebelum apply dan cleanup-nya idempotent.
+    fn emergency_cleanup(&self) -> Response {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        {
+            let mut snap = self.shared.lock().unwrap();
+            snap.state = State::Stopping;
+            snap.stage = "cleanup".into();
+            snap.message =
+                "stop paksa: thread start melewati batas; cleanup journal dijalankan".into();
+        }
+        // Bunuh core lewat handle bersama.
+        let core_taken = {
+            let mut guard = loop {
+                match self.core.try_lock() {
+                    Ok(g) => break Some(g),
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
+            guard.as_mut().and_then(|g| g.take())
+        };
+        if let Some(mut core) = core_taken {
+            core.terminate();
+            let grace_end = (Instant::now() + self.kill_grace).min(deadline);
+            while core.try_wait().is_none() && Instant::now() < grace_end {
+                std::thread::sleep(self.poll_interval);
+            }
+            if core.try_wait().is_none() {
+                core.kill();
+                let grace_end = (Instant::now() + self.kill_grace).min(deadline);
+                while core.try_wait().is_none() && Instant::now() < grace_end {
+                    std::thread::sleep(self.poll_interval);
+                }
+            }
+        }
+        // Journal dari cermin bersama, fallback file journal.
+        let journal = self.journal_shared.lock().unwrap().clone().or_else(|| {
+            std::fs::read_to_string(&self.journal_path)
+                .ok()
+                .and_then(|t| Journal::from_json(&t).ok())
+        });
+        let mut clean = true;
+        if let Some(journal) = &journal {
+            let mut runner_guard = loop {
+                match self.runner.try_lock() {
+                    Ok(g) => break Some(g),
+                    Err(_) => {
+                        if Instant::now() >= deadline {
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            };
+            match runner_guard.as_mut() {
+                Some(runner) => {
+                    let _notes = execute_plan_idempotent(&mut ***runner, &plan_cleanup(journal));
+                    let clean_v4 = runner
+                        .run("ip", &["route"])
+                        .map(|o| !o.contains(&format!("dev {IFACE}")))
+                        .unwrap_or(false);
+                    let clean_v6 = runner
+                        .run("ip", &["-6", "route"])
+                        .map(|o| !o.contains(&format!("dev {IFACE}")))
+                        .unwrap_or(true);
+                    clean = clean_v4 && clean_v6;
+                }
+                None => clean = false,
+            }
+        }
+        if clean {
+            if self.journal_path.exists() {
+                let _ = std::fs::remove_file(&self.journal_path);
+            }
+            *self.journal_shared.lock().unwrap() = None;
+            let msg = "TUN dimatikan (stop paksa sesudah thread start melewati batas); \
+                       route/DNS dipulihkan"
+                .to_string();
+            {
+                let mut snap = self.shared.lock().unwrap();
+                snap.state = State::Disconnected;
+                snap.stage = "disconnected".into();
+                snap.message = msg.clone();
+            }
+            Response::new(true, &State::Disconnected, "cleanup", msg)
+        } else {
+            let msg = "cleanup paksa gagal: route dev usque0 masih ada atau runner sibuk; \
+                       journal dipertahankan"
+                .to_string();
+            {
+                let mut snap = self.shared.lock().unwrap();
+                snap.state = State::CleanupFailed {
+                    stage: "cleanup".into(),
+                };
+                snap.stage = "cleanup".into();
+                snap.message = msg.clone();
+            }
+            Response::new(
+                false,
+                &State::CleanupFailed {
+                    stage: "cleanup".into(),
+                },
+                "cleanup",
+                msg,
+            )
+        }
+    }
+
     pub fn handle(
         &self,
         cmd: HelperCommand,
@@ -1849,6 +2195,14 @@ impl Daemon {
                 // state bukan Disconnected/Error. Slot thread dipegang
                 // selama pemeriksaan+spawn agar tidak ada dua start.
                 let mut slot = self.start_thread.lock().unwrap();
+                // Thread start lama yang sudah selesai (mis. sesudah
+                // cleanup darurat stop) tidak boleh mengunci start
+                // berikutnya: join dan bebaskan slot.
+                if slot.as_ref().map(|h| h.is_finished()).unwrap_or(false) {
+                    if let Some(h) = slot.take() {
+                        let _ = h.join();
+                    }
+                }
                 if slot.is_some() {
                     return self.snapshot_response(
                         false,
@@ -1880,6 +2234,9 @@ impl Daemon {
                     snap.stage = "polkit".into();
                     snap.message = "menunggu otorisasi polkit…".into();
                 }
+                // Cancel direset SEBELUM polkit (bukan di engine.start)
+                // agar stop_tun yang tiba selama polkit tidak tertimpa.
+                self.cancel.store(false, Ordering::SeqCst);
                 // Otorisasi SINKRON selagi peer masih terhubung: klien
                 // berumur pendek (skrip python per panggilan) keluar
                 // sesudah balasan starting, dan pkcheck atas pid yang
@@ -1918,15 +2275,18 @@ impl Daemon {
                     return self.snapshot_response(false, "polkit", e);
                 }
                 // Stop saat Starting: batalkan spawn-wait segera
-                // (flag cancel diperiksa loop spawn; core dibunuh
-                // oleh cleanup start yang gagal), tunggu thread
-                // start selesai, baru cleanup normal — apply tidak
-                // pernah balapan dengan cleanup, tetapi stop tidak
-                // lagi menunggu deadline connect (temuan lapangan
-                // 11 Desember 2026: ganti profil stuck Disconnecting).
+                // (flag cancel diperiksa loop spawn + sebelum tiap
+                // perintah apply), tunggu thread start dengan BATAS
+                // stop_wait; bila melewati batas, cleanup darurat
+                // journal dijalankan dan stop tetap membalas —
+                // stop tidak pernah menunggu join tanpa batas
+                // (temuan lapangan m9: Putuskan tidak mau berhenti).
                 self.cancel.store(true, Ordering::SeqCst);
-                self.wait_start_done();
-                let resp = self.engine.lock().unwrap().stop();
+                let resp = if self.wait_start_done_timeout(self.stop_wait) {
+                    self.engine.lock().unwrap().stop()
+                } else {
+                    self.emergency_cleanup()
+                };
                 if self.snapshot().state == State::Disconnected {
                     self.access.lock().unwrap().clear_owner();
                 }
@@ -2848,6 +3208,7 @@ mod tests {
                 connect_timeout: Duration::from_secs(30),
                 poll_interval: Duration::from_millis(5),
                 kill_grace: Duration::from_millis(50),
+                stop_wait: Duration::from_secs(5),
             },
         );
         let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
@@ -2877,6 +3238,82 @@ mod tests {
             calls.iter().any(|c| c.contains("resolvectl revert usque0")),
             "cleanup harus berjalan: {calls:?}"
         );
+    }
+
+    #[test]
+    fn stop_forced_when_start_thread_stuck_and_core_ignores_sigterm() {
+        let dir = temp_dir("stop-paksa");
+        let (core, config) = make_core_config(&dir);
+        let mut state = MockState::dry_run();
+        // Thread start tertahan di runner (perintah lambat) dan core
+        // mengabaikan SIGTERM: stop tidak boleh menunggu join tanpa
+        // batas — cleanup darurat journal yang menyimpulkan.
+        state.link_show_delay = Some(Duration::from_millis(1500));
+        let runner = MockRunner::new(state);
+        let shared = Arc::clone(&runner.state);
+        let engine = Engine::new(
+            Box::new(runner),
+            Box::new(MockCoreSpawner::new(MockCoreBehavior::IgnoreTerminate)),
+            dir.join("journal.json"),
+            EngineConfig {
+                connect_timeout: Duration::from_secs(30),
+                poll_interval: Duration::from_millis(5),
+                kill_grace: Duration::from_millis(100),
+                stop_wait: Duration::from_millis(100),
+            },
+        );
+        let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
+        assert!(
+            daemon
+                .handle(start_cmd(&core, &config), current_uid(), 1, None)
+                .ok
+        );
+        // Tunggu thread start masuk spawn-wait (journal tertulis;
+        // cek konflik pertama ikut tertahan delay runner 1,5 dtk).
+        for _ in 0..600 {
+            if dir.join("journal.json").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dir.join("journal.json").exists(), "journal harus tertulis");
+        let t0 = Instant::now();
+        let resp = daemon.handle(HelperCommand::StopTun, current_uid(), 1, None);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "stop paksa harus terbatas <10 dtk: {elapsed:?}"
+        );
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.state, "disconnected");
+        assert!(
+            resp.message.contains("stop paksa"),
+            "balasan harus menyebut stop paksa: {}",
+            resp.message
+        );
+        assert!(!dir.join("journal.json").exists(), "journal harus terhapus");
+        // Thread start terlambat selesai: tidak boleh menghidupkan
+        // TUN lagi (state tetap disconnected, tidak ada apply route).
+        daemon.wait_start_done();
+        let st = daemon.handle(HelperCommand::Status, current_uid(), 1, None);
+        assert_eq!(st.state, "disconnected", "{st:?}");
+        let calls = shared.lock().unwrap().calls.clone();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.contains("route del default dev usque0")),
+            "cleanup darurat harus menghapus route: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("route replace")),
+            "thread terlambat tidak boleh apply route: {calls:?}"
+        );
+        // Start berikutnya tidak terkunci slot thread lama.
+        let resp = daemon.handle(start_cmd(&core, &config), current_uid(), 1, None);
+        assert!(resp.ok, "{resp:?}");
+        let resp = daemon.handle(HelperCommand::StopTun, current_uid(), 1, None);
+        assert!(resp.ok, "{resp:?}");
+        daemon.wait_start_done();
     }
 
     #[test]

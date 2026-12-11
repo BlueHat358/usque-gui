@@ -18,8 +18,12 @@ pub mod tray;
 pub mod uninstall;
 pub mod wizard;
 pub mod zt_callback;
+pub mod zt_endpoint;
 
-pub use connect_error::{classify_connect_error, connect_error_message, ConnectErrorKind};
+pub use connect_error::{
+    classify_connect_error, connect_error_message, is_handshake_failure, is_key_mismatch,
+    should_zt_next_attempt, zt_attempts_failure_message, ConnectErrorKind,
+};
 pub use diagnosis::{pick_winner, plan_attempts, plan_attempts_for, Attempt};
 pub use license::{
     classify_license_failure, license_failure_key, license_notice, LicenseFailureKind,
@@ -50,4 +54,8 @@ pub use zt_callback::{
     desktop_entry_points_to, parse_callback, render_desktop_entry, validate_callback, ZtCallback,
     ZtCallbackError, ZtEnrollmentSession, ZtPending, MAX_CALLBACK_LEN, ZT_CALLBACK_SCHEME,
     ZT_DESKTOP_ID, ZT_SCHEME_MIME, ZT_SESSION_TTL_SECS,
+};
+pub use zt_endpoint::{
+    apply_zt_h2_endpoints, is_zt_endpoint_v4, is_zt_endpoint_v6, zt_attempt_snis,
+    zt_endpoint_v4_from_config, ZERO_TRUST_SNI,
 };

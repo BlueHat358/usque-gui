@@ -29,15 +29,17 @@ use usque_logic::wizard::{
     IdentityMethod, IdentityPhase, WizardFacts, WizardStep,
 };
 use usque_logic::{
-    classify_license_failure, classify_zero_trust_register_failure, connect_error_message,
-    enrollment_url, format_bytes, format_rate, license_failure_key, license_notice, migrate_legacy,
-    normalize_team_domain, parse_status_line, plan_attempts_for, plan_uninstall,
-    profile_switch_plan, rate_between, redact_secrets, render_filtered, session_total, transition,
-    uninstall_confirmation_text, validate_jwt, zero_trust_failure_advice, Account, AccountKind,
-    Event, LicenseNotice, LogEntry, LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend,
-    ProxyType, RateHistory, Settings, StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport,
+    apply_zt_h2_endpoints, classify_license_failure, classify_zero_trust_register_failure,
+    connect_error_message, enrollment_url, format_bytes, format_rate, is_handshake_failure,
+    license_failure_key, license_notice, migrate_legacy, normalize_team_domain, parse_status_line,
+    plan_attempts_for, plan_uninstall, profile_switch_plan, rate_between, redact_secrets,
+    render_filtered, session_total, should_zt_next_attempt, transition,
+    uninstall_confirmation_text, validate_jwt, zero_trust_failure_advice, zt_attempt_snis,
+    zt_attempts_failure_message, zt_endpoint_v4_from_config, Account, AccountKind, Event,
+    LicenseNotice, LogEntry, LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType,
+    RateHistory, Settings, StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport,
     UninstallFacts, UninstallStep, WarpStatus, Winner, ZtEnrollmentSession,
-    ZERO_TRUST_CONSOLE_COMMAND,
+    ZERO_TRUST_CONSOLE_COMMAND, ZERO_TRUST_SNI,
 };
 
 /// Panduan mendapatkan team token Zero Trust: field nama tim,
@@ -176,6 +178,23 @@ pub struct UsqueApp {
     disconnect_started: Option<Instant>,
     /// Terakhir query status timeout disconnect dilakukan.
     disconnect_timeout_checked: Option<Instant>,
+    /// stop_tun sudah dikirim ulang sesudah timeout disconnect.
+    disconnect_resent: bool,
+    /// Tombol "Paksa berhenti" tampil (helper masih sibuk sesudah
+    /// stop ulang, atau tidak responsif).
+    force_stop_available: bool,
+    /// Paksa berhenti sedang berjalan.
+    force_stop_in_flight: bool,
+    /// Percobaan SNI Zero Trust sesi connect ini (model George:
+    /// endpoint 197.x + SNI zt-masque lebih dulu).
+    zt_attempts: Vec<String>,
+    zt_attempt_idx: usize,
+    /// Endpoint Zero Trust 162.159.197.x dari config akun aktif.
+    zt_endpoint: Option<String>,
+    /// Kombinasi ZT yang warp aktif sudah disimpan ke profil.
+    zt_winner_saved: bool,
+    /// Detail error connect terakhir (keputusan percobaan ZT).
+    last_connect_error: Option<String>,
     /// register_rx berikutnya adalah hasil `enroll`, bukan register.
     enroll_applying: bool,
     /// Sesudah enroll sukses, lanjutkan connect yang tertunda.
@@ -354,6 +373,31 @@ enum TunMsg {
         session_gone: bool,
         cleanup_failed: Option<String>,
         detail: String,
+        /// Socket helper tidak menjawab sama sekali (timeout/
+        /// protokol), bukan sekadar sibuk.
+        unresponsive: bool,
+    },
+    /// Hasil tombol "Paksa berhenti".
+    ForceStopResult { outcome: ForceStopOutcome },
+}
+
+/// Hasil paksa berhenti TUN dari GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForceStopOutcome {
+    /// Helper mengonfirmasi sesi hilang (disconnected/error).
+    Gone {
+        detail: String,
+    },
+    CleanupFailed {
+        detail: String,
+    },
+    /// Helper menjawab tetapi sesi masih berjalan/sibuk.
+    Busy {
+        detail: String,
+    },
+    /// Socket helper tidak menjawab sama sekali.
+    Unresponsive {
+        detail: String,
     },
 }
 
@@ -453,6 +497,14 @@ impl UsqueApp {
             pending_profile_switch: None,
             disconnect_started: None,
             disconnect_timeout_checked: None,
+            disconnect_resent: false,
+            force_stop_available: false,
+            force_stop_in_flight: false,
+            zt_attempts: Vec::new(),
+            zt_attempt_idx: 0,
+            zt_endpoint: None,
+            zt_winner_saved: false,
+            last_connect_error: None,
             enroll_applying: false,
             pending_connect_after_enroll: false,
             zt_last_token_hash: None,
@@ -1348,6 +1400,209 @@ impl UsqueApp {
     }
 
     fn connect(&mut self) {
+        self.connect_inner(true);
+    }
+
+    /// Sinkronkan endpoint Zero Trust akun dari config: baca
+    /// endpoint_v4 hasil enroll (162.159.197.x), tulis
+    /// endpoint_h2_v4 ke config agar core H2 men-dial node ZT,
+    /// dan isi endpoint profil-profil akun itu. Mengembalikan
+    /// endpoint ZT.
+    fn zt_sync_endpoint(&mut self, account_id: &str) -> Result<String, String> {
+        let account = self
+            .store
+            .account(account_id)
+            .cloned()
+            .ok_or_else(|| "akun Zero Trust tidak ditemukan".to_string())?;
+        let config_path = paths::account_config_path(&account);
+        let text = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("config akun Zero Trust tidak terbaca: {e}"))?;
+        let endpoint = zt_endpoint_v4_from_config(&text)?;
+        let updated = apply_zt_h2_endpoints(&text)?;
+        if updated != text {
+            std::fs::write(&config_path, &updated)
+                .map_err(|e| format!("gagal menulis endpoint_h2_v4 ke config akun: {e}"))?;
+            set_config_permissions(&config_path);
+            self.push_log(format!(
+                "endpoint Zero Trust {endpoint} dipasang ke config (endpoint_h2_v4)"
+            ));
+        }
+        let active_id = self.store.active_profile().map(|p| p.id.clone());
+        for profile in self.store.profiles.iter_mut() {
+            if profile.account_id == account_id {
+                profile.settings.endpoint_v4 = endpoint.clone();
+                if Some(&profile.id) == active_id.as_ref() {
+                    self.settings.endpoint_v4 = endpoint.clone();
+                }
+            }
+        }
+        self.persist_store();
+        save_settings(&self.settings);
+        Ok(endpoint)
+    }
+
+    /// Siapkan percobaan connect Zero Trust (model George):
+    /// endpoint 197.x dari config + urutan SNI [winner?, SNI ZT,
+    /// SNI bug]. False = connect ditunda (enroll dulu).
+    fn zt_prepare(&mut self) -> bool {
+        let Some(account) = self.store.active_account().cloned() else {
+            return true;
+        };
+        if account.kind != AccountKind::ZeroTrust {
+            self.zt_attempts.clear();
+            self.zt_endpoint = None;
+            return true;
+        }
+        match self.zt_sync_endpoint(&account.id) {
+            Ok(endpoint) => {
+                let winner_sni = self
+                    .settings
+                    .winner
+                    .as_ref()
+                    .filter(|w| w.endpoint == endpoint)
+                    .map(|w| w.sni.clone());
+                self.zt_attempts = zt_attempt_snis(&self.settings.sni_bug, winner_sni.as_deref());
+                self.zt_attempt_idx = 0;
+                self.zt_endpoint = Some(endpoint.clone());
+                self.zt_winner_saved = false;
+                self.push_log(format!(
+                    "Zero Trust: endpoint {endpoint}, urutan SNI percobaan: {}",
+                    self.zt_attempts.join(", ")
+                ));
+                true
+            }
+            Err(e) => {
+                // Endpoint ZT belum ada (config lama): enroll ulang
+                // memperbaikinya; connect menyusul sesudah enroll.
+                self.notice = Some(e.clone());
+                self.push_log_warn(format!("endpoint Zero Trust belum siap: {e}"));
+                self.pending_connect_after_enroll = true;
+                self.start_enroll(&account.id);
+                false
+            }
+        }
+    }
+
+    /// Settings efektif untuk percobaan connect saat ini: profil
+    /// ZT memakai SNI percobaan + endpoint ZT dari config.
+    fn effective_connect_settings(&self) -> Settings {
+        let mut s = self.settings.clone();
+        let is_zt = self
+            .store
+            .active_account()
+            .map(|a| a.kind == AccountKind::ZeroTrust)
+            .unwrap_or(false);
+        if is_zt && !self.zt_attempts.is_empty() {
+            if let Some(sni) = self.zt_attempts.get(self.zt_attempt_idx) {
+                s.sni_bug = sni.clone();
+            }
+            s.winner = None;
+            if let Some(ep) = &self.zt_endpoint {
+                s.endpoint_v4 = ep.clone();
+            }
+        }
+        s
+    }
+
+    /// Lanjut ke percobaan SNI ZT berikutnya bila kegagalan ini
+    /// membenarkannya. Mengembalikan true bila percobaan berikutnya
+    /// disiapkan (pemanggil membersihkan sesi lalu connect_inner).
+    fn zt_advance_attempt(&mut self, detail: &str) -> bool {
+        let kind = self
+            .store
+            .active_account()
+            .map(|a| a.kind)
+            .unwrap_or(AccountKind::Warp);
+        if !should_zt_next_attempt(kind, detail, self.zt_attempt_idx, self.zt_attempts.len()) {
+            return false;
+        }
+        let cur = self
+            .zt_attempts
+            .get(self.zt_attempt_idx)
+            .cloned()
+            .unwrap_or_default();
+        let next = self
+            .zt_attempts
+            .get(self.zt_attempt_idx + 1)
+            .cloned()
+            .unwrap_or_default();
+        self.push_log(format!(
+            "SNI {cur} ditolak endpoint Zero Trust; mencoba SNI {next}…"
+        ));
+        self.zt_attempt_idx += 1;
+        true
+    }
+
+    /// Pesan kegagalan akhir connect (ZT: sebut endpoint + semua
+    /// SNI yang dicoba; selain itu klasifikasi existing).
+    fn connect_failure_notice(&self, detail: &str) -> String {
+        let kind = self
+            .store
+            .active_account()
+            .map(|a| a.kind)
+            .unwrap_or(AccountKind::Warp);
+        if kind == AccountKind::ZeroTrust
+            && is_handshake_failure(detail)
+            && !self.zt_attempts.is_empty()
+        {
+            let attempted: Vec<String> = self
+                .zt_attempts
+                .iter()
+                .take(self.zt_attempt_idx + 1)
+                .cloned()
+                .collect();
+            return zt_attempts_failure_message(
+                self.zt_endpoint.as_deref().unwrap_or("?"),
+                &attempted,
+                detail,
+            );
+        }
+        connect_error_message(kind, detail)
+    }
+
+    /// Simpan kombinasi ZT yang warp aktif ke profil (winner) +
+    /// pemberitahuan jujur soal SNI yang dipakai.
+    fn zt_save_winner(&mut self) {
+        if self.zt_winner_saved || self.zt_attempts.is_empty() {
+            return;
+        }
+        let Some(endpoint) = self.zt_endpoint.clone() else {
+            return;
+        };
+        let Some(sni) = self.zt_attempts.get(self.zt_attempt_idx).cloned() else {
+            return;
+        };
+        let eff = self.effective_connect_settings();
+        let winner = Winner {
+            transport: eff.effective_transport(),
+            connect_port: eff.effective_connect_port(),
+            endpoint: endpoint.clone(),
+            sni: sni.clone(),
+        };
+        self.settings.apply_diagnosis_winner(winner);
+        self.settings.endpoint_v4 = endpoint.clone();
+        self.persist_active_settings();
+        self.zt_winner_saved = true;
+        if sni.eq_ignore_ascii_case(ZERO_TRUST_SNI) {
+            self.notice = Some(format!(
+                "Terhubung lewat endpoint Zero Trust {endpoint} dengan SNI \
+                 {ZERO_TRUST_SNI}. SNI bug tidak dipakai profil ini, jadi \
+                 kuota aplikasi mungkin tidak terkonversi untuk profil \
+                 Zero Trust ini."
+            ));
+        } else {
+            self.notice = Some(format!(
+                "Terhubung lewat endpoint Zero Trust {endpoint} dengan SNI \
+                 bug {sni} — node Zero Trust menerima SNI bug, kuota \
+                 aplikasi mungkin terkonversi untuk profil ini."
+            ));
+        }
+        self.push_log(format!(
+            "Zero Trust terhubung: endpoint {endpoint} SNI {sni} (tersimpan ke profil)"
+        ));
+    }
+
+    fn connect_inner(&mut self, reset_zt_attempts: bool) {
         // Sisa sesi sebelumnya (core masih jalan sesudah Error) wajib
         // dibersihkan dulu, kalau tidak connect berikutnya menabrak
         // proses lama ("proses berjalan sebelumnya").
@@ -1397,11 +1652,19 @@ impl UsqueApp {
         ) {
             return;
         }
+        if reset_zt_attempts {
+            self.last_connect_error = None;
+            self.zt_winner_saved = false;
+            if !self.zt_prepare() {
+                return;
+            }
+        }
         match self.mode {
             Mode::Tun => self.connect_tun(),
             Mode::Proxy => {
                 self.apply(Event::Connect(Mode::Proxy));
-                let args = build_proxy_args(&self.settings);
+                let eff = self.effective_connect_settings();
+                let args = build_proxy_args(&eff);
                 match CoreProc::spawn(
                     &paths::core_binary(),
                     &self.active_config_path(),
@@ -1453,11 +1716,9 @@ impl UsqueApp {
     /// Connect mode TUN: start_tun di thread latar lewat helper,
     /// hasil masuk lewat channel TunMsg (pola yang sama dengan proxy).
     fn connect_tun(&mut self) {
-        let params = StartTunParams::from_settings(
-            &self.settings,
-            paths::core_binary(),
-            self.active_config_path(),
-        );
+        let eff = self.effective_connect_settings();
+        let params =
+            StartTunParams::from_settings(&eff, paths::core_binary(), self.active_config_path());
         self.apply(Event::Connect(Mode::Tun));
         let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
@@ -1510,6 +1771,7 @@ impl UsqueApp {
             self.tun_stop = Some(Arc::new(AtomicBool::new(true)));
         }
         if let Some(tx) = self.tun_tx.clone() {
+            self.push_log("stop_tun dikirim ke helper".into());
             std::thread::spawn(move || tun_stop_worker(tx));
         }
         self.helper_stage = Some("cleanup".into());
@@ -1761,6 +2023,9 @@ impl UsqueApp {
             self.apply(Event::Disconnect);
             self.disconnect_started = Some(Instant::now());
             self.disconnect_timeout_checked = None;
+            self.disconnect_resent = false;
+            self.force_stop_available = false;
+            self.force_stop_in_flight = false;
             self.begin_tun_stop();
             self.push_log("memutuskan TUN lewat helper…".into());
             self.sync_system_proxy();
@@ -1813,12 +2078,32 @@ impl UsqueApp {
         } else {
             vec![self.settings.sni_bug.trim().to_string()]
         };
-        let endpoint = self.settings.endpoint_v4.clone();
         let zero_trust = self
             .store
             .active_account()
             .map(|a| a.kind == AccountKind::ZeroTrust)
             .unwrap_or(false);
+        // Diagnosa ZT memakai endpoint 197.x dari config (dan
+        // endpoint_h2_v4 config disinkronkan) — bukan endpoint
+        // personal profil.
+        let endpoint = if zero_trust {
+            match self
+                .store
+                .active_account()
+                .map(|a| a.id.clone())
+                .and_then(|id| self.zt_sync_endpoint(&id).ok())
+            {
+                Some(ep) => ep,
+                None => {
+                    self.notice = Some(
+                        "Endpoint Zero Trust belum siap; jalankan Perbarui enrollment dulu.".into(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            self.settings.endpoint_v4.clone()
+        };
         let config_path = self.active_config_path();
         let (tx, rx) = std::sync::mpsc::channel::<DiagMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
@@ -2145,6 +2430,7 @@ impl UsqueApp {
                                         ev.code.as_deref().unwrap_or("error"),
                                         ev.message.as_deref().unwrap_or("")
                                     );
+                                    self.last_connect_error = Some(detail.clone());
                                     // Akun ZT + key mismatch =
                                     // enrollment belum lengkap: beri
                                     // jalan keluar, bukan error mentah.
@@ -2176,6 +2462,16 @@ impl UsqueApp {
                         ) {
                             self.apply(Event::CoreDied("core berhenti".into()));
                             self.sync_system_proxy();
+                            // Zero Trust: core mati sesudah error
+                            // handshake -> percobaan SNI berikutnya.
+                            let probe = self
+                                .last_connect_error
+                                .clone()
+                                .unwrap_or_else(|| "core berhenti".to_string());
+                            if self.zt_advance_attempt(&probe) {
+                                self.disconnect_core_only();
+                                self.connect_inner(false);
+                            }
                         }
                     }
                 }
@@ -2198,18 +2494,35 @@ impl UsqueApp {
             }
         }
         // Timeout disconnect: helper tidak mengonfirmasi berhenti
-        // dalam 20 dtk -> query status; bila helper sudah tidak
-        // punya sesi, paksa Disconnected lokal (temuan lapangan
-        // 11 Desember 2026: stuck Disconnecting).
+        // dalam 20 dtk -> kirim stop_tun ulang + query status;
+        // 10 dtk berikutnya helper masih sibuk -> tombol Paksa
+        // berhenti tampil. Tidak pernah stuck Disconnecting tanpa
+        // jalan keluar (temuan lapangan m9).
         if matches!(self.state, usque_logic::State::Disconnecting) {
             let started = self.disconnect_started.get_or_insert_with(Instant::now);
+            let elapsed = started.elapsed();
             let last_check = self.disconnect_timeout_checked;
-            let due = started.elapsed() >= Duration::from_secs(20)
-                && last_check
-                    .map(|t| t.elapsed() >= Duration::from_secs(20))
-                    .unwrap_or(true);
+            let interval = if self.disconnect_resent {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(20)
+            };
+            let due = elapsed >= Duration::from_secs(20)
+                && last_check.map(|t| t.elapsed() >= interval).unwrap_or(true);
             if due {
                 self.disconnect_timeout_checked = Some(Instant::now());
+                if !self.disconnect_resent {
+                    self.disconnect_resent = true;
+                    self.push_log(
+                        "timeout disconnect 20 detik: mengirim stop_tun ulang dan memeriksa status helper…"
+                            .into(),
+                    );
+                    if let Some(tx) = self.tun_tx.clone() {
+                        std::thread::spawn(move || tun_stop_worker(tx));
+                    }
+                } else {
+                    self.push_log("timeout disconnect: memeriksa status helper lagi…".into());
+                }
                 if let Some(tx) = self.tun_tx.clone() {
                     std::thread::spawn(move || {
                         let client = HelperClient::from_env();
@@ -2219,12 +2532,14 @@ impl UsqueApp {
                                     session_gone: true,
                                     cleanup_failed: None,
                                     detail: "helper disconnected".into(),
+                                    unresponsive: false,
                                 },
                                 HelperOutcome::Error { stage, detail } => {
                                     TunMsg::StopTimeoutStatus {
                                         session_gone: true,
                                         cleanup_failed: None,
                                         detail: format!("[{stage}] {detail}"),
+                                        unresponsive: false,
                                     }
                                 }
                                 HelperOutcome::CleanupFailed { detail } => {
@@ -2232,18 +2547,21 @@ impl UsqueApp {
                                         session_gone: false,
                                         cleanup_failed: Some(detail),
                                         detail: "cleanup gagal".into(),
+                                        unresponsive: false,
                                     }
                                 }
                                 HelperOutcome::Connected { .. } => TunMsg::StopTimeoutStatus {
                                     session_gone: false,
                                     cleanup_failed: None,
                                     detail: "helper masih connected".into(),
+                                    unresponsive: false,
                                 },
                                 HelperOutcome::InProgress { stage, .. } => {
                                     TunMsg::StopTimeoutStatus {
                                         session_gone: false,
                                         cleanup_failed: None,
                                         detail: format!("helper sibuk: {stage}"),
+                                        unresponsive: false,
                                     }
                                 }
                             },
@@ -2251,6 +2569,7 @@ impl UsqueApp {
                                 session_gone: e.is_missing(),
                                 cleanup_failed: None,
                                 detail: e.user_message(),
+                                unresponsive: !e.is_missing(),
                             },
                         };
                         tx.send(msg);
@@ -2283,6 +2602,9 @@ impl UsqueApp {
                                     info.loc.as_deref().unwrap_or("?")
                                 ));
                                 self.trace = Some(info);
+                                // Kombinasi ZT yang warp aktif
+                                // disimpan ke profil.
+                                self.zt_save_winner();
                             } else {
                                 self.on_trace_failed("trace menunjukkan warp tidak aktif".into());
                             }
@@ -2306,6 +2628,7 @@ impl UsqueApp {
                         self.account_busy = None;
                         match result {
                             Ok(_) => {
+                                let mut zt_sync_err: Option<String> = None;
                                 if let Some(id) = &account_id {
                                     if let Some(acc) =
                                         self.store.accounts.iter_mut().find(|a| &a.id == id)
@@ -2313,10 +2636,27 @@ impl UsqueApp {
                                         acc.enrolled = true;
                                     }
                                     self.persist_store();
+                                    // Endpoint ZT hasil enroll (197.x)
+                                    // dipasang ke config + profil.
+                                    match self.zt_sync_endpoint(id) {
+                                        Ok(ep) => {
+                                            self.push_log(format!(
+                                                "enroll: endpoint Zero Trust {ep} terpasang"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.push_log_warn(format!(
+                                                "enroll selesai tetapi endpoint ZT belum siap: {e}"
+                                            ));
+                                            zt_sync_err = Some(e);
+                                        }
+                                    }
                                 }
-                                self.notice = Some(
-                                    "Device key Zero Trust ter-enroll. Akun siap dipakai.".into(),
-                                );
+                                self.notice = Some(match zt_sync_err {
+                                    Some(e) => e,
+                                    None => "Device key Zero Trust ter-enroll. Akun siap dipakai."
+                                        .into(),
+                                });
                                 self.push_log("enroll: device key terdaftar".into());
                                 if self.wizard_active {
                                     self.identity_phase = identity_phase_on_submit_end();
@@ -2612,15 +2952,16 @@ impl UsqueApp {
                     };
                     self.apply(Event::HelperError(shown));
                 }
-                // Klasifikasi error connect: akun ZT dengan key
-                // mismatch diarahkan ke Perbarui enrollment, bukan
-                // pesan core mentah (temuan lapangan 11 Des 2026).
-                let kind = self
-                    .store
-                    .active_account()
-                    .map(|a| a.kind)
-                    .unwrap_or(AccountKind::Warp);
-                let classified = connect_error_message(kind, &detail);
+                // Zero Trust: kegagalan handshake mencoba SNI
+                // berikutnya di endpoint ZT yang sama (model
+                // George: SNI bug dulu, SNI ZT fallback).
+                self.last_connect_error = Some(detail.clone());
+                if self.zt_advance_attempt(&detail) {
+                    self.clear_tun_session();
+                    self.connect_inner(false);
+                    return false;
+                }
+                let classified = self.connect_failure_notice(&detail);
                 if classified != detail {
                     self.push_log_warn(format!("connect gagal: {classified}"));
                 }
@@ -2634,6 +2975,7 @@ impl UsqueApp {
                     "TUN berhenti; route/DNS dipulihkan helper".into(),
                     true,
                 );
+                self.push_log("stop selesai: helper mengonfirmasi TUN berhenti".into());
                 if matches!(self.state, usque_logic::State::Disconnecting) {
                     self.apply(Event::CleanupOk);
                 }
@@ -2726,6 +3068,7 @@ impl UsqueApp {
                 session_gone,
                 cleanup_failed,
                 detail,
+                unresponsive,
             } => {
                 if !matches!(self.state, usque_logic::State::Disconnecting) {
                     return true;
@@ -2745,10 +3088,71 @@ impl UsqueApp {
                     self.clear_tun_session();
                     return false;
                 }
-                self.push_log_debug(format!(
-                    "timeout disconnect: helper masih sibuk ({detail}); menunggu lagi"
-                ));
+                if unresponsive {
+                    self.force_stop_available = true;
+                    self.push_log_warn(format!(
+                        "timeout disconnect: helper tidak menjawab status ({detail}); tombol Paksa berhenti tersedia"
+                    ));
+                    return true;
+                }
+                let elapsed = self
+                    .disconnect_started
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                if elapsed >= Duration::from_secs(30) && !self.force_stop_available {
+                    self.force_stop_available = true;
+                    self.push_log(format!(
+                        "timeout disconnect: helper masih sibuk sesudah stop ulang ({detail}); tombol Paksa berhenti tersedia"
+                    ));
+                } else {
+                    self.push_log(format!(
+                        "timeout disconnect: balasan status helper: {detail}; menunggu lagi"
+                    ));
+                }
                 true
+            }
+            TunMsg::ForceStopResult { outcome } => {
+                self.force_stop_in_flight = false;
+                if !matches!(self.state, usque_logic::State::Disconnecting) {
+                    return true;
+                }
+                match outcome {
+                    ForceStopOutcome::Gone { detail } => {
+                        self.push_log(format!(
+                            "paksa berhenti: helper mengonfirmasi TUN berhenti ({detail})"
+                        ));
+                        self.apply(Event::CleanupOk);
+                        self.trace = None;
+                        self.clear_tun_session();
+                        false
+                    }
+                    ForceStopOutcome::CleanupFailed { detail } => {
+                        self.push_log_warn(format!("paksa berhenti: cleanup gagal ({detail})"));
+                        self.apply(Event::CleanupErr(detail.clone()));
+                        self.notice = Some(format!("Cleanup TUN gagal: {detail}"));
+                        self.clear_tun_session();
+                        false
+                    }
+                    ForceStopOutcome::Busy { detail } => {
+                        self.push_log(format!(
+                            "paksa berhenti: helper masih sibuk ({detail}); tombol tetap tersedia"
+                        ));
+                        true
+                    }
+                    ForceStopOutcome::Unresponsive { detail } => {
+                        let msg = format!(
+                            "Helper TUN tidak responsif ({detail}). Restart helper: \
+                             sudo systemctl restart usque-helper, lalu periksa \
+                             route/DNS sebelum connect lagi."
+                        );
+                        self.push_log_warn(format!("paksa berhenti: {msg}"));
+                        self.apply(Event::HelperError(msg.clone()));
+                        self.notice = Some(msg);
+                        self.trace = None;
+                        self.clear_tun_session();
+                        false
+                    }
+                }
             }
             TunMsg::StartupIdle => {
                 self.clear_tun_session();
@@ -2761,6 +3165,30 @@ impl UsqueApp {
     /// cleanup route/DNS lewat helper agar tidak bocor.
     fn on_trace_failed(&mut self, detail: String) {
         let tun = self.active_mode() == Mode::Tun && self.tun_tx.is_some();
+        // Zero Trust mode Proxy: kegagalan handshake mencoba SNI
+        // berikutnya sebelum menyerah.
+        if !tun {
+            let probe = self
+                .last_connect_error
+                .clone()
+                .unwrap_or_else(|| detail.clone());
+            if self.zt_advance_attempt(&probe) {
+                self.apply(Event::TraceFailed(detail.clone()));
+                self.disconnect_core_only();
+                self.sync_system_proxy();
+                self.connect_inner(false);
+                return;
+            }
+            if self
+                .store
+                .active_account()
+                .map(|a| a.kind == AccountKind::ZeroTrust)
+                .unwrap_or(false)
+                && is_handshake_failure(&probe)
+            {
+                self.notice = Some(self.connect_failure_notice(&probe));
+            }
+        }
         self.apply(Event::TraceFailed(detail.clone()));
         if tun {
             self.notice = Some(format!(
@@ -2772,6 +3200,64 @@ impl UsqueApp {
         } else {
             self.disconnect_core_only();
             self.sync_system_proxy();
+        }
+    }
+
+    /// Paksa berhenti: kirim stop_tun + status sekali lagi; hasil
+    /// menentukan Disconnected / CleanupFailed / tetap Disconnecting
+    /// (helper sibuk) / Error (helper tidak responsif).
+    fn force_stop(&mut self) {
+        if !matches!(self.state, usque_logic::State::Disconnecting) || self.force_stop_in_flight {
+            return;
+        }
+        self.force_stop_in_flight = true;
+        self.push_log("paksa berhenti: mengirim stop_tun + status ke helper…".into());
+        if let Some(tx) = self.tun_tx.clone() {
+            std::thread::spawn(move || {
+                let client = HelperClient::from_env();
+                let outcome = match client.stop_tun() {
+                    Ok(resp) => match map_helper_state(&resp) {
+                        HelperOutcome::Disconnected { .. } => ForceStopOutcome::Gone {
+                            detail: "helper disconnected".into(),
+                        },
+                        HelperOutcome::Error { stage, detail } => ForceStopOutcome::Gone {
+                            detail: format!("[{stage}] {detail}"),
+                        },
+                        HelperOutcome::CleanupFailed { detail } => {
+                            ForceStopOutcome::CleanupFailed { detail }
+                        }
+                        HelperOutcome::Connected { .. } => ForceStopOutcome::Busy {
+                            detail: "helper masih connected".into(),
+                        },
+                        HelperOutcome::InProgress { stage, .. } => ForceStopOutcome::Busy {
+                            detail: format!("helper sibuk: {stage}"),
+                        },
+                    },
+                    Err(stop_err) => match client.status() {
+                        Ok(resp) => match map_helper_state(&resp) {
+                            HelperOutcome::Disconnected { .. } => ForceStopOutcome::Gone {
+                                detail: "helper disconnected".into(),
+                            },
+                            HelperOutcome::Error { stage, detail } => ForceStopOutcome::Gone {
+                                detail: format!("[{stage}] {detail}"),
+                            },
+                            HelperOutcome::CleanupFailed { detail } => {
+                                ForceStopOutcome::CleanupFailed { detail }
+                            }
+                            HelperOutcome::Connected { .. } => ForceStopOutcome::Busy {
+                                detail: "helper masih connected".into(),
+                            },
+                            HelperOutcome::InProgress { stage, .. } => ForceStopOutcome::Busy {
+                                detail: format!("helper sibuk: {stage}"),
+                            },
+                        },
+                        Err(_) => ForceStopOutcome::Unresponsive {
+                            detail: stop_err.user_message(),
+                        },
+                    },
+                };
+                tx.send(TunMsg::ForceStopResult { outcome });
+            });
         }
     }
 
@@ -3068,13 +3554,23 @@ fn tun_stop_worker(tx: WakeTx<TunMsg>) {
             },
             HelperOutcome::InProgress { .. } => tun_wait_stopped(&client),
         },
-        Err(e) => TunMsg::CleanupFailed {
-            detail: if e.is_missing() {
-                format!("{} Status route/DNS tidak diketahui.", e.user_message())
+        Err(e) => {
+            if e.is_missing() {
+                TunMsg::CleanupFailed {
+                    detail: format!("{} Status route/DNS tidak diketahui.", e.user_message()),
+                }
             } else {
-                e.user_message()
-            },
-        },
+                // Socket tidak menjawab: bukan cleanup gagal, melainkan
+                // helper tidak responsif — jalur timeout/paksa berhenti
+                // yang menyimpulkan.
+                TunMsg::StopTimeoutStatus {
+                    session_gone: false,
+                    cleanup_failed: None,
+                    detail: e.user_message(),
+                    unresponsive: true,
+                }
+            }
+        }
     };
     tx.send(msg);
 }
@@ -3986,6 +4482,27 @@ impl UsqueApp {
                         false,
                         egui::Button::new("Memutuskan…").min_size(egui::vec2(180.0, 48.0)),
                     );
+                    if self.force_stop_available {
+                        ui.add_space(8.0);
+                        ui.label(
+                            "Helper belum mengonfirmasi berhenti. Paksa berhenti \
+                             mengirim stop sekali lagi dan memeriksa status helper.",
+                        );
+                        let label = if self.force_stop_in_flight {
+                            "Memaksa berhenti…"
+                        } else {
+                            "Paksa berhenti"
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.force_stop_in_flight,
+                                egui::Button::new(label).min_size(egui::vec2(180.0, 40.0)),
+                            )
+                            .clicked()
+                        {
+                            self.force_stop();
+                        }
+                    }
                 }
                 usque_logic::State::CleanupFailed { .. } => {
                     if ui
@@ -5040,6 +5557,122 @@ mod startup_sync_tests {
         assert_eq!(app.switch_pending.as_deref(), Some(p2.id.as_str()));
         // Profil aktif belum berubah sebelum konfirmasi.
         assert_eq!(app.store.active_profile().unwrap().id, "profil-utama");
+    }
+
+    fn zt_app() -> UsqueApp {
+        let mut store = migrate_legacy(Some(Settings::default()), true, 1);
+        let zt = store
+            .add_account("zerotrust", AccountKind::ZeroTrust, 2)
+            .unwrap();
+        let p = store
+            .add_profile(
+                "zt",
+                &zt.id,
+                Settings {
+                    sni_bug: "vn-oc.ruangguru.com".into(),
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+        store.set_active(&p.id).unwrap();
+        let mut app = UsqueApp {
+            store,
+            ..UsqueApp::default()
+        };
+        app.settings = app.store.active_profile().unwrap().settings.clone();
+        app.zt_attempts = zt_attempt_snis(&app.settings.sni_bug, None);
+        app.zt_endpoint = Some("162.159.197.3".into());
+        app
+    }
+
+    #[test]
+    fn zt_attempt_advances_on_handshake_failure() {
+        let mut app = zt_app();
+        // Urutan George: SNI bug dulu di endpoint 197.x.
+        assert_eq!(
+            app.zt_attempts,
+            vec![
+                "vn-oc.ruangguru.com".to_string(),
+                "zt-masque.cloudflareclient.com".to_string()
+            ]
+        );
+        let eff = app.effective_connect_settings();
+        assert_eq!(eff.sni_bug, "vn-oc.ruangguru.com");
+        assert_eq!(eff.endpoint_v4, "162.159.197.3");
+        // Gagal handshake -> percobaan berikutnya SNI ZT.
+        assert!(app.zt_advance_attempt(
+            "connect_failed failed to dial connect-ip: tls: unknown certificate"
+        ));
+        assert_eq!(app.zt_attempt_idx, 1);
+        let eff = app.effective_connect_settings();
+        assert_eq!(eff.sni_bug, "zt-masque.cloudflareclient.com");
+        // Percobaan habis: tidak lanjut, pesan akhir menyebut endpoint + SNI.
+        assert!(!app.zt_advance_attempt("tls: unknown certificate"));
+        let msg = app.connect_failure_notice("tls: unknown certificate");
+        assert!(msg.contains("162.159.197.3"), "{msg}");
+        assert!(msg.contains("vn-oc.ruangguru.com"), "{msg}");
+        assert!(msg.contains("zt-masque.cloudflareclient.com"), "{msg}");
+    }
+
+    #[test]
+    fn zt_winner_saved_on_success() {
+        let mut app = zt_app();
+        app.zt_save_winner();
+        assert!(app.zt_winner_saved);
+        let w = app.settings.winner.as_ref().unwrap();
+        assert_eq!(w.endpoint, "162.159.197.3");
+        assert_eq!(w.sni, "vn-oc.ruangguru.com");
+        assert_eq!(app.settings.endpoint_v4, "162.159.197.3");
+        let notice = app.notice.clone().unwrap();
+        assert!(notice.contains("SNI bug"), "{notice}");
+    }
+
+    #[test]
+    fn force_stop_unresponsive_escapes_disconnecting() {
+        let mut app = zt_app();
+        app.state = usque_logic::State::Disconnecting;
+        app.disconnect_started = Some(Instant::now() - Duration::from_secs(31));
+        // Status sibuk sesudah 30 dtk -> tombol Paksa berhenti.
+        let keep = app.handle_tun_msg(TunMsg::StopTimeoutStatus {
+            session_gone: false,
+            cleanup_failed: None,
+            detail: "helper sibuk: spawn".into(),
+            unresponsive: false,
+        });
+        assert!(keep);
+        assert!(app.force_stop_available);
+        // Paksa berhenti: helper tidak menjawab -> Error, bukan stuck.
+        let keep = app.handle_tun_msg(TunMsg::ForceStopResult {
+            outcome: ForceStopOutcome::Unresponsive {
+                detail: "helper tidak membalas dalam 30 detik".into(),
+            },
+        });
+        assert!(!keep);
+        assert!(matches!(
+            app.state,
+            usque_logic::State::Error {
+                stage: usque_logic::Stage::Helper,
+                ..
+            }
+        ));
+        assert!(app
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("systemctl restart usque-helper"));
+    }
+
+    #[test]
+    fn force_stop_gone_disconnects() {
+        let mut app = zt_app();
+        app.state = usque_logic::State::Disconnecting;
+        let keep = app.handle_tun_msg(TunMsg::ForceStopResult {
+            outcome: ForceStopOutcome::Gone {
+                detail: "helper disconnected".into(),
+            },
+        });
+        assert!(!keep);
+        assert_eq!(app.state, usque_logic::State::Disconnected);
     }
 
     #[test]

@@ -138,6 +138,14 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
             Event::CleanupErr(detail) => Ok(State::CleanupFailed {
                 detail: detail.clone(),
             }),
+            // Helper tidak responsif di tengah disconnect (paksa
+            // berhenti gagal menjangkau helper): jalan keluar
+            // terminal Error, bukan stuck Disconnecting selamanya
+            // (temuan lapangan 11 Desember 2026).
+            Event::HelperError(detail) => Ok(State::Error {
+                stage: Stage::Helper,
+                detail: detail.clone(),
+            }),
             _ => Err(invalid(state, event)),
         },
         State::Error { .. } => match event {
@@ -316,9 +324,21 @@ mod tests {
                 ..
             }
         ));
-        // HelperError tidak valid saat disconnecting: kegagalan cleanup
-        // di sana harus lewat CleanupErr -> CleanupFailed.
-        assert!(transition(&State::Disconnecting, &Event::HelperError("x".into())).is_err());
+        // HelperError saat Disconnecting = helper tidak responsif
+        // di tengah stop (paksa berhenti): jalan keluar terminal
+        // Error agar tidak stuck Disconnecting (temuan m9).
+        let s = transition(
+            &State::Disconnecting,
+            &Event::HelperError("helper tidak responsif".into()),
+        )
+        .unwrap();
+        assert!(matches!(
+            s,
+            State::Error {
+                stage: Stage::Helper,
+                ..
+            }
+        ));
         assert!(transition(&State::Disconnected, &Event::HelperError("x".into())).is_err());
     }
 
