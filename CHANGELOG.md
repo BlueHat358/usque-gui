@@ -25,6 +25,13 @@ and this project adheres to
   a possible duplicate core register run) when register was
   triggered twice in quick succession; a second register call
   while an account operation is running is now ignored.
+- Deleting the installed core manually while the helper stays
+  installed no longer produces a raw TUN error: the helper
+  reports "core terpasang tidak ditemukan; pasang ulang helper"
+  in its status (stage `validasi`), and the GUI Home screen
+  shows that notice with a "Pasang ulang helper" button when
+  TUN mode is selected. Proxy mode, register, and diagnosis
+  keep using the bundled core and are unaffected.
 - Uninstall now removes every artifact the new install paths
   create: the installed core (`/usr/local/bin/usque-core` and
   `/usr/lib/usque-gui/usque-core`), `/usr/local/bin/usque-helper`,

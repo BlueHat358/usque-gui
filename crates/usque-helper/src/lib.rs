@@ -737,7 +737,7 @@ pub fn resolve_core_path(
                 }
             }
             Err(format!(
-                "{reason}; core terpasang root-owned tidak ditemukan (pasang ulang helper)"
+                "{reason}; core terpasang tidak ditemukan; pasang ulang helper"
             ))
         }
     }
@@ -2099,6 +2099,22 @@ impl Daemon {
             snap.state,
             State::Error { .. } | State::CleanupFailed { .. }
         );
+        // Core terpasang hilang (dihapus manual selagi helper
+        // terpasang): laporkan sebagai stage validasi agar GUI
+        // menampilkan pemberitahuan + tombol pasang ulang, bukan
+        // error mentah saat start berikutnya.
+        if matches!(snap.state, State::Disconnected)
+            && !sibling_core_candidates()
+                .iter()
+                .any(|c| core_usable(c, core_owner_uid()).is_ok())
+        {
+            return Response::new(
+                ok,
+                &snap.state,
+                "validasi",
+                "core terpasang tidak ditemukan; pasang ulang helper",
+            );
+        }
         Response::new(ok, &snap.state, &snap.stage, snap.message)
     }
 
@@ -3159,6 +3175,34 @@ mod tests {
         let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234, None);
         assert_eq!(resp.state, "error");
         assert_eq!(resp.stage, "polkit");
+    }
+
+    #[test]
+    fn status_reports_missing_installed_core_as_validasi() {
+        // Core terpasang dihapus manual selagi helper terpasang:
+        // status melaporkannya sebagai validasi agar GUI
+        // menawarkan pasang ulang, bukan error mentah saat start.
+        let dir = temp_dir("status-core-hilang");
+        let engine = Engine::new(
+            Box::new(MockRunner::dry_run()),
+            Box::new(MockCoreSpawner::new(MockCoreBehavior::Connect)),
+            dir.join("journal.json"),
+            EngineConfig::fast(),
+        );
+        let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
+        let core_missing = !sibling_core_candidates()
+            .iter()
+            .any(|c| core_usable(c, core_owner_uid()).is_ok());
+        let resp = daemon.handle(HelperCommand::Status, current_uid(), 1234, None);
+        if core_missing {
+            assert_eq!(resp.stage, "validasi", "{resp:?}");
+            assert!(
+                resp.message.contains("core terpasang tidak ditemukan"),
+                "{resp:?}"
+            );
+        } else {
+            assert_ne!(resp.stage, "validasi", "{resp:?}");
+        }
     }
 
     #[test]

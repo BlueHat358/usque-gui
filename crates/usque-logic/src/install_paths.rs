@@ -113,6 +113,24 @@ pub fn resolve_helper_core_path(
     None
 }
 
+/// Apakah Beranda perlu menawarkan pasang ulang helper: mode TUN,
+/// tidak ada sesi aktif, helper terpasang (socket ada), tetapi
+/// core terpasang hilang (dihapus manual) atau helper sendiri
+/// melaporkan core hilang di statusnya. Mode Proxy tidak
+/// terpengaruh (core bawaan paket dipakai GUI langsung).
+pub fn needs_helper_reinstall(
+    mode_tun: bool,
+    session_active: bool,
+    helper_available: bool,
+    installed_core_exists: bool,
+    helper_reports_core_missing: bool,
+) -> bool {
+    mode_tun
+        && !session_active
+        && helper_available
+        && (!installed_core_exists || helper_reports_core_missing)
+}
+
 /// Path exe untuk Exec handler callback Zero Trust. Di dalam
 /// AppImage, `current_exe` menunjuk path mount sementara
 /// (/tmp/.mount*) yang hilang sesudah AppImage ditutup; env
@@ -399,6 +417,22 @@ mod tests {
         assert!(!is_appimage_mount_path(Path::new(
             "/usr/lib/usque-gui/usque-core"
         )));
+    }
+
+    #[test]
+    fn reinstall_offered_only_for_tun_with_missing_core() {
+        // Core terpasang dihapus manual: socket helper ada, core
+        // tidak -> tawarkan pasang ulang.
+        assert!(needs_helper_reinstall(true, false, true, false, false));
+        // Helper melaporkan sendiri core hilang.
+        assert!(needs_helper_reinstall(true, false, true, true, true));
+        // Core ada dan helper diam: tidak perlu.
+        assert!(!needs_helper_reinstall(true, false, true, true, false));
+        // Mode Proxy tidak terpengaruh.
+        assert!(!needs_helper_reinstall(false, false, true, false, true));
+        // Sesi aktif / helper belum terpasang: bukan jalur ini.
+        assert!(!needs_helper_reinstall(true, true, true, false, true));
+        assert!(!needs_helper_reinstall(true, false, false, false, true));
     }
 
     #[test]

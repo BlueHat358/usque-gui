@@ -1765,6 +1765,28 @@ impl UsqueApp {
     /// Connect mode TUN: start_tun di thread latar lewat helper,
     /// hasil masuk lewat channel TunMsg (pola yang sama dengan proxy).
     fn connect_tun(&mut self) {
+        // Core terpasang hilang: jangan start TUN yang pasti gagal
+        // validasi; arahkan ke tombol Pasang ulang helper.
+        if usque_logic::install_paths::needs_helper_reinstall(
+            true,
+            false,
+            crate::helper_client::default_socket_path().exists(),
+            usque_logic::install_paths::installed_core_candidates()
+                .iter()
+                .any(|p| p.exists()),
+            self.helper_stage.as_deref() == Some("validasi")
+                && self
+                    .helper_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("core terpasang tidak ditemukan")),
+        ) {
+            self.notice = Some(
+                "Core terpasang tidak ditemukan; pasang ulang helper lewat tombol \
+                 \"Pasang ulang helper\" di Beranda."
+                    .into(),
+            );
+            return;
+        }
         let eff = self.effective_connect_settings();
         // Core yang di-spawn helper root harus core terpasang
         // (root-owned, terbaca root), bukan discovery GUI: dari
@@ -4588,6 +4610,40 @@ impl UsqueApp {
                             ui.ctx().copy_text(cmd.to_string());
                         }
                     });
+                }
+                ui.add_space(12.0);
+            } else if usque_logic::install_paths::needs_helper_reinstall(
+                self.mode == Mode::Tun,
+                session_active,
+                crate::helper_client::default_socket_path().exists(),
+                usque_logic::install_paths::installed_core_candidates()
+                    .iter()
+                    .any(|p| p.exists()),
+                self.helper_stage.as_deref() == Some("validasi")
+                    && self
+                        .helper_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("core terpasang tidak ditemukan")),
+            ) {
+                // Helper terpasang tetapi core terpasang hilang
+                // (dihapus manual): TUN tidak bisa jalan sampai
+                // helper dipasang ulang; Proxy tetap memakai core
+                // bawaan paket.
+                ui.label(
+                    "Core terpasang tidak ditemukan; pasang ulang helper agar TUN \
+                     bisa jalan. Mode Proxy tetap bisa memakai core bawaan paket.",
+                );
+                if self.wizard_install_rx.is_some() {
+                    ui.label("Memasang ulang helper… setujui prompt password admin bila muncul.");
+                } else if Self::wizard_install_paths().is_some() {
+                    if ui.button("Pasang ulang helper").clicked() {
+                        self.wizard_install_helper();
+                    }
+                } else {
+                    ui.label(
+                        "Skrip install tidak ditemukan di paket ini. Pasang ulang \
+                         dari paket zip/AppImage resmi.",
+                    );
                 }
                 ui.add_space(12.0);
             }
