@@ -41,6 +41,29 @@ impl Attempt {
 }
 
 pub fn plan_attempts(endpoint: &str, sni_candidates: &[String]) -> Vec<Attempt> {
+    plan_attempts_for(endpoint, sni_candidates, false)
+}
+
+/// SNI kandidat tambahan untuk profil Zero Trust: endpoint ZT
+/// memilih key berdasarkan SNI cloudflareaccess.com (core connect
+/// ke https://cloudflareaccess.com), jadi diagnosa profil ZT
+/// mencobanya juga selain SNI profil + default.
+pub const ZERO_TRUST_SNI: &str = "cloudflareaccess.com";
+
+pub fn plan_attempts_for(
+    endpoint: &str,
+    sni_candidates: &[String],
+    zero_trust: bool,
+) -> Vec<Attempt> {
+    let mut candidates: Vec<String> = sni_candidates.to_vec();
+    if zero_trust
+        && !candidates
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case(ZERO_TRUST_SNI))
+    {
+        candidates.push(ZERO_TRUST_SNI.to_string());
+    }
+    let sni_candidates: &[String] = &candidates;
     let mut plan = vec![
         Attempt {
             transport: Transport::Quic,
@@ -105,6 +128,32 @@ mod tests {
     fn plan_without_candidates_is_defaults_only() {
         let plan = plan_attempts("162.159.198.2", &[]);
         assert_eq!(plan.len(), 2);
+    }
+
+    #[test]
+    fn plan_zero_trust_adds_cloudflareaccess_sni() {
+        let plan = plan_attempts_for("162.159.198.2", &["vn-oc.ruangguru.com".into()], true);
+        assert!(
+            plan.iter().any(|a| a.sni == ZERO_TRUST_SNI),
+            "kandidat SNI ZT harus ada: {plan:?}"
+        );
+        // SNI profil tetap dicoba sebelum SNI ZT.
+        let bug = plan
+            .iter()
+            .position(|a| a.sni == "vn-oc.ruangguru.com")
+            .unwrap();
+        let zt = plan.iter().position(|a| a.sni == ZERO_TRUST_SNI).unwrap();
+        assert!(bug < zt);
+        // Tanpa duplikat bila SNI profil sudah cloudflareaccess.com.
+        let plan2 = plan_attempts_for("162.159.198.2", &["cloudflareaccess.com".into()], true);
+        assert_eq!(
+            plan2.iter().filter(|a| a.sni == ZERO_TRUST_SNI).count(),
+            4,
+            "satu kandidat = 4 percobaan, tanpa duplikat"
+        );
+        // Profil personal tidak menambah kandidat ZT.
+        let plan3 = plan_attempts_for("162.159.198.2", &[], false);
+        assert_eq!(plan3.len(), 2);
     }
 
     #[test]

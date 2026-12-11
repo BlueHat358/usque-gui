@@ -864,6 +864,8 @@ pub enum MockCoreBehavior {
     ErrorEvent(String),
     /// Error transien lalu connected (retry internal core).
     ErrorThenConnect(String),
+    /// Error identik berulang N kali lalu diam (retry core ZT).
+    RepeatedError(String, u32),
     /// Langsung keluar.
     DieImmediately,
 }
@@ -933,6 +935,11 @@ impl CoreSpawner for MockCoreSpawner {
             MockCoreBehavior::ErrorThenConnect(msg) => {
                 let _ = tx.send(CoreEvent::Error(msg.clone()));
                 let _ = tx.send(CoreEvent::Connected);
+            }
+            MockCoreBehavior::RepeatedError(msg, n) => {
+                for _ in 0..*n {
+                    let _ = tx.send(CoreEvent::Error(msg.clone()));
+                }
             }
             MockCoreBehavior::DieImmediately => {
                 self.kill_switch.store(true, Ordering::SeqCst);
@@ -1181,6 +1188,10 @@ pub struct Engine {
     journal: Option<Journal>,
     last_message: String,
     shared: Arc<Mutex<StatusSnapshot>>,
+    /// Pembatalan start yang sedang berjalan: stop_tun saat
+    /// Starting memasang flag ini agar spawn-wait berhenti segera
+    /// (bukan menunggu deadline connect), lalu cleanup berjalan.
+    cancel: Arc<AtomicBool>,
     pub log: Vec<String>,
 }
 
@@ -1206,6 +1217,7 @@ impl Engine {
                 stage: "disconnected".into(),
                 message: "helper siap".into(),
             })),
+            cancel: Arc::new(AtomicBool::new(false)),
             log: Vec::new(),
         }
     }
@@ -1217,6 +1229,12 @@ impl Engine {
     /// Handle snapshot bersama untuk pembaca status (Daemon).
     pub fn shared_status(&self) -> Arc<Mutex<StatusSnapshot>> {
         Arc::clone(&self.shared)
+    }
+
+    /// Handle flag pembatalan start (dipakai Daemon::StopTun tanpa
+    /// mengunci engine yang sedang dipegang thread start).
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     /// Salin state/stage/message terkini ke snapshot bersama (lock singkat).
@@ -1297,6 +1315,7 @@ impl Engine {
                 );
             }
         }
+        self.cancel.store(false, Ordering::SeqCst);
         self.state = State::Starting;
         self.set_progress("konflik", "memeriksa konflik TUN…");
 
@@ -1388,7 +1407,18 @@ impl Engine {
         // Error dicatat sebagai last_error dan penantian dilanjutkan;
         // gagal hanya bila core Exited atau deadline habis.
         let mut last_error: Option<String> = None;
+        // Dedupe error core identik berulang (temuan lapangan
+        // 11 Desember 2026: error ZT yang sama membanjiri log GUI
+        // tiap retry): publikasikan sekali, hitung pengulangan, dan
+        // ringkas saat error berubah atau penantian berakhir.
+        let mut error_repeats: u32 = 0;
         let wait_result: Result<(), (String, String)> = loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                break Err((
+                    "dibatalkan".to_string(),
+                    "start dibatalkan oleh stop_tun".to_string(),
+                ));
+            }
             if !iface_ready && self.runner.run("ip", &["link", "show", IFACE]).is_ok() {
                 iface_ready = true;
             }
@@ -1398,8 +1428,23 @@ impl Engine {
                 match ev {
                     CoreEvent::Connected => connected = true,
                     CoreEvent::Error(m) => {
-                        self.set_progress("spawn", format!("core error, menunggu retry: {m}"));
-                        last_error = Some(m);
+                        if last_error.as_deref() == Some(m.as_str()) {
+                            error_repeats += 1;
+                        } else {
+                            if error_repeats > 1 {
+                                if let Some(prev) = &last_error {
+                                    self.set_progress(
+                                        "spawn",
+                                        format!(
+                                            "core error sama berulang {error_repeats} kali: {prev}"
+                                        ),
+                                    );
+                                }
+                            }
+                            error_repeats = 1;
+                            self.set_progress("spawn", format!("core error, menunggu retry: {m}"));
+                            last_error = Some(m);
+                        }
                     }
                     CoreEvent::Exited(m) => exited = Some(m),
                     CoreEvent::Disconnected => {}
@@ -1416,6 +1461,9 @@ impl Engine {
             }
             if Instant::now() >= deadline {
                 let suffix = match &last_error {
+                    Some(m) if error_repeats > 1 => {
+                        format!("; error terakhir core (berulang {error_repeats} kali): {m}")
+                    }
                     Some(m) => format!("; error terakhir core: {m}"),
                     None => String::new(),
                 };
@@ -1681,8 +1729,10 @@ impl Engine {
 /// → apply → verifikasi. Balasan start_tun sesudah otorisasi
 /// `{ok:true,state:"starting",stage:"start"}`; hasil akhir dibaca lewat
 /// polling `status` (snapshot bersama, lock singkat per tahap).
-/// `stop_tun` saat Starting menunggu thread start selesai (join) lalu
-/// cleanup normal — tidak pernah balapan dengan apply.
+/// `stop_tun` saat Starting membatalkan spawn-wait lewat flag cancel
+/// (thread start membersihkan core-nya sendiri), menunggu thread
+/// selesai (join), lalu cleanup normal — tidak pernah balapan
+/// dengan apply dan tidak menunggu deadline connect.
 #[derive(Clone)]
 pub struct Daemon {
     pub engine: Arc<Mutex<Engine>>,
@@ -1690,17 +1740,20 @@ pub struct Daemon {
     pub polkit: Arc<Mutex<Box<dyn PolkitChecker>>>,
     shared: Arc<Mutex<StatusSnapshot>>,
     start_thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Daemon {
     pub fn new(engine: Engine, access: AccessControl, polkit: Box<dyn PolkitChecker>) -> Daemon {
         let shared = engine.shared_status();
+        let cancel = engine.cancel_handle();
         Daemon {
             engine: Arc::new(Mutex::new(engine)),
             access: Arc::new(Mutex::new(access)),
             polkit: Arc::new(Mutex::new(polkit)),
             shared,
             start_thread: Arc::new(Mutex::new(None)),
+            cancel,
         }
     }
 
@@ -1864,8 +1917,14 @@ impl Daemon {
                 if let Err(e) = self.polkit.lock().unwrap().authorize(pid, starttime) {
                     return self.snapshot_response(false, "polkit", e);
                 }
-                // Stop saat Starting: tunggu start tuntas dulu, baru
-                // cleanup — apply tidak pernah balapan dengan cleanup.
+                // Stop saat Starting: batalkan spawn-wait segera
+                // (flag cancel diperiksa loop spawn; core dibunuh
+                // oleh cleanup start yang gagal), tunggu thread
+                // start selesai, baru cleanup normal — apply tidak
+                // pernah balapan dengan cleanup, tetapi stop tidak
+                // lagi menunggu deadline connect (temuan lapangan
+                // 11 Desember 2026: ganti profil stuck Disconnecting).
+                self.cancel.store(true, Ordering::SeqCst);
                 self.wait_start_done();
                 let resp = self.engine.lock().unwrap().stop();
                 if self.snapshot().state == State::Disconnected {
@@ -2778,11 +2837,18 @@ mod tests {
         let (core, config) = make_core_config(&dir);
         let runner = MockRunner::dry_run();
         let shared = Arc::clone(&runner.state);
+        // Deadline connect jauh (30 dtk): stop harus membatalkan
+        // spawn-wait segera, bukan menunggu deadline (temuan
+        // lapangan 11 Desember 2026).
         let engine = Engine::new(
             Box::new(runner),
             Box::new(MockCoreSpawner::new(MockCoreBehavior::NeverConnect)),
             dir.join("journal.json"),
-            EngineConfig::fast(),
+            EngineConfig {
+                connect_timeout: Duration::from_secs(30),
+                poll_interval: Duration::from_millis(5),
+                kill_grace: Duration::from_millis(50),
+            },
         );
         let daemon = Daemon::new(engine, AccessControl::new(vec![]), Box::new(AllowPolkit));
         assert!(
@@ -2790,9 +2856,17 @@ mod tests {
                 .handle(start_cmd(&core, &config), current_uid(), 1, None)
                 .ok
         );
-        // Stop saat Starting: menunggu thread start (timeout core) lalu
+        // Beri thread start waktu masuk spawn-wait.
+        std::thread::sleep(Duration::from_millis(100));
+        // Stop saat Starting: membatalkan spawn-wait segera lalu
         // cleanup; hasil akhir disconnected, journal terhapus, route bersih.
+        let t0 = Instant::now();
         let resp = daemon.handle(HelperCommand::StopTun, current_uid(), 1, None);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "stop saat Starting harus cepat (pembatalan), bukan menunggu deadline 30 dtk: {:?}",
+            t0.elapsed()
+        );
         assert!(resp.ok, "{resp:?}");
         assert_eq!(resp.state, "disconnected");
         assert!(!dir.join("journal.json").exists());
@@ -2803,6 +2877,28 @@ mod tests {
             calls.iter().any(|c| c.contains("resolvectl revert usque0")),
             "cleanup harus berjalan: {calls:?}"
         );
+    }
+
+    #[test]
+    fn repeated_core_errors_are_deduped_with_summary() {
+        let dir = temp_dir("dedupe-error");
+        let (mut engine, _shared, _kill) = make_engine(
+            &dir,
+            MockState::dry_run(),
+            MockCoreBehavior::RepeatedError("connect_failed unknown certificate".into(), 5),
+        );
+        let req = validated(&dir);
+        let resp = engine.start(&req, current_uid());
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.stage, "timeout");
+        assert!(
+            resp.message.contains("berulang 5 kali"),
+            "ringkasan pengulangan harus ada: {}",
+            resp.message
+        );
+        // Snapshot terakhir adalah pesan timeout, bukan banjir error.
+        let st = engine.status_response();
+        assert!(st.message.contains("berulang 5 kali"), "{}", st.message);
     }
 
     #[test]

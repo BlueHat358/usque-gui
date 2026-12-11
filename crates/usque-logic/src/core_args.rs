@@ -103,6 +103,34 @@ pub fn build_register_jwt_args(jwt: &str) -> Vec<String> {
     ]
 }
 
+/// Enroll device key MASQUE (`enroll [-n <nama>]`): mendaftarkan
+/// public key device ke akun dan memperbarui config (endpoint key,
+/// IP device). Wajib sesudah register Zero Trust: register --jwt
+/// saja belum mendaftarkan device key, sehingga handshake MASQUE
+/// ditolak server ("unknown certificate" / key pinning mismatch,
+/// bukti lapangan 11 Desember 2026). Nama device memakai nama akun
+/// yang disanitasi; kosong = tanpa flag -n.
+pub fn build_enroll_args(device_name: &str) -> Vec<String> {
+    let mut args = vec!["enroll".to_string()];
+    let name = sanitize_device_name(device_name);
+    if !name.is_empty() {
+        args.push("-n".to_string());
+        args.push(name);
+    }
+    args
+}
+
+/// Nama device aman untuk argv core: huruf/angka/spasi/-/_/. saja,
+/// maks 64 karakter, tanpa spasi beruntun di tepi.
+pub fn sanitize_device_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+        .take(64)
+        .collect();
+    cleaned.trim().to_string()
+}
+
 /// Pasang license key WARP+ ke akun yang sudah registered
 /// (`account set <key>`; core menolak bila config belum ada).
 /// Key adalah rahasia: pemanggil wajib me-redact log-nya.
@@ -118,6 +146,21 @@ pub fn build_account_set_args(license_key: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::settings::Winner;
+
+    #[test]
+    fn enroll_args_with_sanitized_device_name() {
+        assert_eq!(
+            build_enroll_args("zerotrust"),
+            vec!["enroll", "-n", "zerotrust"]
+        );
+        assert_eq!(build_enroll_args(""), vec!["enroll"]);
+        // Karakter berbahaya dibuang; tidak ada injeksi argv.
+        assert_eq!(sanitize_device_name("a; rm -rf /"), "a rm -rf");
+        assert_eq!(
+            build_enroll_args("  PC BlueHat  "),
+            vec!["enroll", "-n", "PC BlueHat"]
+        );
+    }
 
     #[test]
     fn socks_defaults_bind_loopback_and_status_json() {

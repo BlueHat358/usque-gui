@@ -23,7 +23,6 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Disconnected,
-    Registering,
     Connecting { mode: Mode },
     Connected { mode: Mode, since_unix: u64 },
     Disconnecting,
@@ -33,9 +32,6 @@ pub enum State {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    StartRegister,
-    RegisterOk,
-    RegisterErr(String),
     Connect(Mode),
     CoreConnected {
         since_unix: u64,
@@ -77,25 +73,12 @@ fn invalid(state: &State, event: &Event) -> TransitionError {
 }
 
 /// Satu-satunya jalan mengubah state. Transisi yang tidak masuk akal
-/// (mis. Connected langsung ke Registering) ditolak, bukan ditebak.
+/// (mis. Connected langsung Connect lagi) ditolak, bukan ditebak.
 pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError> {
     match state {
         State::Disconnected => match event {
-            Event::StartRegister => Ok(State::Registering),
             Event::Connect(mode) => Ok(State::Connecting { mode: *mode }),
             Event::Reset => Ok(State::Disconnected),
-            _ => Err(invalid(state, event)),
-        },
-        State::Registering => match event {
-            Event::RegisterOk => Ok(State::Disconnected),
-            Event::RegisterErr(detail) => Ok(State::Error {
-                stage: Stage::Register,
-                detail: detail.clone(),
-            }),
-            Event::CoreError(detail) => Ok(State::Error {
-                stage: Stage::Register,
-                detail: detail.clone(),
-            }),
             _ => Err(invalid(state, event)),
         },
         State::Connecting { mode } => match event {
@@ -145,6 +128,11 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
             _ => Err(invalid(state, event)),
         },
         State::Disconnecting => match event {
+            // Disconnect berulang saat sudah Disconnecting adalah
+            // idempoten (klik ganti profil beruntun di lapangan
+            // 11 Desember 2026 menghasilkan WARN transisi ditolak
+            // dan stop worker ganda): tetap Disconnecting.
+            Event::Disconnect => Ok(State::Disconnecting),
             Event::CoreStopped => Ok(State::Disconnected),
             Event::CleanupOk => Ok(State::Disconnected),
             Event::CleanupErr(detail) => Ok(State::CleanupFailed {
@@ -154,7 +142,6 @@ pub fn transition(state: &State, event: &Event) -> Result<State, TransitionError
         },
         State::Error { .. } => match event {
             Event::Reset => Ok(State::Disconnected),
-            Event::StartRegister => Ok(State::Registering),
             Event::Connect(mode) => Ok(State::Connecting { mode: *mode }),
             Event::Disconnect => Ok(State::Disconnecting),
             _ => Err(invalid(state, event)),
@@ -172,7 +159,6 @@ impl State {
     pub fn label_id(&self) -> String {
         match self {
             State::Disconnected => "Terputus".to_string(),
-            State::Registering => "Mendaftarkan akun WARP…".to_string(),
             State::Connecting { mode } => format!("Menghubungkan ({})…", mode.label_id()),
             State::Connected { mode, .. } => format!("Terhubung ({})", mode.label_id()),
             State::Disconnecting => "Memutuskan…".to_string(),
@@ -266,18 +252,17 @@ mod tests {
     }
 
     #[test]
-    fn register_flow() {
-        let s = transition(&State::Disconnected, &Event::StartRegister).unwrap();
-        assert_eq!(s, State::Registering);
-        let s = transition(&s, &Event::RegisterErr("network".into())).unwrap();
-        assert!(matches!(
-            s,
-            State::Error {
-                stage: Stage::Register,
-                ..
-            }
-        ));
-        let s = transition(&s, &Event::Reset).unwrap();
+    fn disconnect_is_idempotent_and_cancels_connecting() {
+        // Bukti lapangan 11 Desember 2026: ganti profil saat
+        // Disconnecting memanggil Disconnect berulang; harus
+        // idempoten, bukan transisi ditolak.
+        let s = transition(&State::Disconnecting, &Event::Disconnect).unwrap();
+        assert_eq!(s, State::Disconnecting);
+        // Disconnect saat Connecting membatalkan connect.
+        let s = transition(&State::Connecting { mode: Mode::Tun }, &Event::Disconnect).unwrap();
+        assert_eq!(s, State::Disconnecting);
+        // Konfirmasi helper berhenti menutup Disconnecting.
+        let s = transition(&s, &Event::CleanupOk).unwrap();
         assert_eq!(s, State::Disconnected);
     }
 
@@ -288,7 +273,6 @@ mod tests {
             mode: Mode::Tun,
             since_unix: 1,
         };
-        assert!(transition(&connected, &Event::StartRegister).is_err());
         assert!(transition(&connected, &Event::Connect(Mode::Proxy)).is_err());
     }
 

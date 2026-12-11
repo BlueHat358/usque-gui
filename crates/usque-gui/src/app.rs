@@ -14,8 +14,8 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{
-    build_account_set_args, build_attempt_socks_args, build_proxy_args, build_register_args,
-    build_register_jwt_args,
+    build_account_set_args, build_attempt_socks_args, build_enroll_args, build_proxy_args,
+    build_register_args, build_register_jwt_args,
 };
 use usque_logic::tray::{
     backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_window_close, quit_may_proceed,
@@ -29,14 +29,15 @@ use usque_logic::wizard::{
     IdentityMethod, IdentityPhase, WizardFacts, WizardStep,
 };
 use usque_logic::{
-    classify_license_failure, classify_zero_trust_register_failure, enrollment_url, format_bytes,
-    format_rate, license_failure_key, license_notice, migrate_legacy, normalize_team_domain,
-    parse_status_line, plan_attempts, plan_uninstall, profile_switch_plan, rate_between,
-    redact_secrets, render_filtered, session_total, transition, uninstall_confirmation_text,
-    validate_jwt, zero_trust_failure_advice, Account, AccountKind, Event, LicenseNotice, LogEntry,
-    LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory, Settings,
-    StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep,
-    WarpStatus, Winner, ZtEnrollmentSession, ZERO_TRUST_CONSOLE_COMMAND,
+    classify_license_failure, classify_zero_trust_register_failure, connect_error_message,
+    enrollment_url, format_bytes, format_rate, license_failure_key, license_notice, migrate_legacy,
+    normalize_team_domain, parse_status_line, plan_attempts_for, plan_uninstall,
+    profile_switch_plan, rate_between, redact_secrets, render_filtered, session_total, transition,
+    uninstall_confirmation_text, validate_jwt, zero_trust_failure_advice, Account, AccountKind,
+    Event, LicenseNotice, LogEntry, LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend,
+    ProxyType, RateHistory, Settings, StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport,
+    UninstallFacts, UninstallStep, WarpStatus, Winner, ZtEnrollmentSession,
+    ZERO_TRUST_CONSOLE_COMMAND,
 };
 
 /// Panduan mendapatkan team token Zero Trust: field nama tim,
@@ -167,6 +168,21 @@ pub struct UsqueApp {
     delete_profile_confirm: Option<String>,
     /// Ganti profil menunggu konfirmasi putus sesi.
     switch_pending: Option<String>,
+    /// Ganti profil terkonfirmasi, menunggu state Disconnected
+    /// untuk dieksekusi (temuan lapangan 11 Desember 2026: profil
+    /// berubah saat masih Disconnecting dan sesi stuck).
+    pending_profile_switch: Option<String>,
+    /// Kapan Disconnecting dimulai (timeout 20 dtk -> query status).
+    disconnect_started: Option<Instant>,
+    /// Terakhir query status timeout disconnect dilakukan.
+    disconnect_timeout_checked: Option<Instant>,
+    /// register_rx berikutnya adalah hasil `enroll`, bukan register.
+    enroll_applying: bool,
+    /// Sesudah enroll sukses, lanjutkan connect yang tertunda.
+    pending_connect_after_enroll: bool,
+    /// Hash token callback terakhir yang dikonsumsi (dedupe callback
+    /// identik berulang dalam satu sesi enrollment).
+    zt_last_token_hash: Option<u64>,
     /// Team token Zero Trust di wizard (sekali pakai, tidak disimpan).
     wizard_jwt_text: String,
     /// Domain tim Zero Trust di wizard (hanya untuk tombol buka
@@ -332,6 +348,13 @@ enum TunMsg {
     StartupCleanupFailed { detail: String },
     /// Sinkronisasi startup: tidak ada sesi TUN berjalan.
     StartupIdle,
+    /// Hasil query status sesudah timeout disconnect 20 dtk:
+    /// helper masih punya sesi TUN atau tidak.
+    StopTimeoutStatus {
+        session_gone: bool,
+        cleanup_failed: Option<String>,
+        detail: String,
+    },
 }
 
 fn now_unix() -> u64 {
@@ -427,6 +450,12 @@ impl UsqueApp {
             delete_account_confirm: None,
             delete_profile_confirm: None,
             switch_pending: None,
+            pending_profile_switch: None,
+            disconnect_started: None,
+            disconnect_timeout_checked: None,
+            enroll_applying: false,
+            pending_connect_after_enroll: false,
+            zt_last_token_hash: None,
             wizard_jwt_text: String::new(),
             wizard_team_domain: String::new(),
             zt_open_fallback: None,
@@ -695,6 +724,19 @@ impl UsqueApp {
     /// tampilkan jendela, fokuskan Register. Token tidak pernah
     /// masuk log (hanya panjangnya).
     fn apply_zt_token(&mut self, ctx: &egui::Context, token: String) {
+        // Dedupe: callback identik berulang (browser/handler bisa
+        // memicu berkali-kali) hanya dikonsumsi sekali per sesi.
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            token.hash(&mut h);
+            h.finish()
+        };
+        if self.zt_last_token_hash == Some(hash) {
+            self.push_log_debug("token callback duplikat diabaikan".into());
+            return;
+        }
+        self.zt_last_token_hash = Some(hash);
         let len = token.chars().count();
         match self.zt_context {
             ZtContext::Wizard => {
@@ -788,6 +830,17 @@ impl UsqueApp {
                     _ => {}
                 }
                 self.state = next;
+                if self.state == usque_logic::State::Disconnected {
+                    self.disconnect_started = None;
+                    self.disconnect_timeout_checked = None;
+                    if let Some(id) = self.pending_profile_switch.take() {
+                        self.apply_profile_switch(&id);
+                        self.notice = Some(
+                            "Profil berganti sesudah sesi terputus. Tekan Hubungkan untuk memakai profil ini."
+                                .into(),
+                        );
+                    }
+                }
             }
             Err(e) => self.push_log_warn(format!("transisi ditolak: {e}")),
         }
@@ -874,9 +927,47 @@ impl UsqueApp {
     }
 
     fn account_config_valid(&self, account: &Account) -> bool {
+        // Akun Zero Trust belum enrolled = belum valid: config ada
+        // tetapi device key belum terdaftar, handshake akan ditolak.
+        if account.needs_enrollment() {
+            return false;
+        }
         std::fs::read_to_string(paths::account_config_path(account))
             .map(|t| config_looks_valid(&t))
             .unwrap_or(false)
+    }
+
+    /// Config file ada + isinya valid (tanpa syarat enrollment):
+    /// menentukan tombol "Perbarui enrollment" bisa dijalankan.
+    fn account_config_file_valid(&self, account: &Account) -> bool {
+        std::fs::read_to_string(paths::account_config_path(account))
+            .map(|t| config_looks_valid(&t))
+            .unwrap_or(false)
+    }
+
+    /// Jalankan core `enroll` untuk akun (device key ZT). Hasil
+    /// masuk lewat register_rx dengan enroll_applying=true.
+    fn start_enroll(&mut self, account_id: &str) {
+        if self.register_rx.is_some() {
+            return;
+        }
+        let Some(account) = self.store.account(account_id).cloned() else {
+            return;
+        };
+        let config_path = paths::account_config_path(&account);
+        self.enroll_applying = true;
+        self.account_busy = Some(account_id.to_string());
+        self.register_account_id = Some(account_id.to_string());
+        self.register_rx = Some(run_once(
+            paths::core_binary(),
+            config_path,
+            build_enroll_args(&account.name),
+            self.wake_ctx(),
+        ));
+        self.push_log(format!(
+            "enroll: mendaftarkan device key akun {}…",
+            account.name
+        ));
     }
 
     /// Simpan settings kerja ke profil aktif + profiles.json +
@@ -910,6 +1001,13 @@ impl UsqueApp {
     /// tampilkan konfirmasi putus (switch_pending).
     fn request_profile_switch(&mut self, profile_id: &str) {
         if self.store.active_profile().map(|p| p.id.as_str()) == Some(profile_id) {
+            return;
+        }
+        if matches!(self.state, usque_logic::State::Disconnecting) {
+            // Sudah dalam proses putus: profil terbaru yang menang,
+            // dieksekusi saat Disconnected. Jangan kirim stop lagi.
+            self.pending_profile_switch = Some(profile_id.to_string());
+            self.push_log_debug("ganti profil menunggu sesi terputus (Disconnecting)".into());
             return;
         }
         match profile_switch_plan(self.session_active()) {
@@ -1007,6 +1105,11 @@ impl UsqueApp {
         };
         if let Some(acc) = self.store.accounts.iter_mut().find(|a| a.id == account_id) {
             acc.kind = kind;
+            if kind == AccountKind::ZeroTrust {
+                // Register ulang ZT: device key lama tidak lagi
+                // berlaku untuk akun baru sampai enroll ulang.
+                acc.enrolled = false;
+            }
         }
         self.persist_store();
         self.register_zt = method == IdentityMethod::ZeroTrust;
@@ -1015,7 +1118,10 @@ impl UsqueApp {
         self.cancel_zt_session();
         self.account_busy = Some(account_id.to_string());
         self.register_account_id = Some(account_id.to_string());
-        self.apply(Event::StartRegister);
+        // Register adalah operasi akun, bukan sesi: tidak menyentuh
+        // state machine sesi (temuan lapangan 11 Desember 2026:
+        // Connected + StartRegister ditolak). Status berjalan
+        // dibaca dari register_rx/account_busy.
         self.register_rx = Some(run_once(
             paths::core_binary(),
             config_path,
@@ -1263,6 +1369,18 @@ impl UsqueApp {
         if !self.registered() {
             self.notice = Some("Belum ada akun WARP. Tekan Register dulu.".into());
             return;
+        }
+        if let Some(acc) = self.store.active_account().cloned() {
+            if acc.needs_enrollment() {
+                // Akun ZT belum enrolled: handshake pasti ditolak.
+                // Enroll dulu, connect menyusul sesudah sukses.
+                self.pending_connect_after_enroll = true;
+                self.notice = Some(
+                    "Akun Zero Trust belum enroll device key. Menjalankan enroll dulu…".into(),
+                );
+                self.start_enroll(&acc.id);
+                return;
+            }
         }
         if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
             self.notice = Some(
@@ -1632,9 +1750,17 @@ impl UsqueApp {
     }
 
     fn disconnect(&mut self) {
+        if matches!(self.state, usque_logic::State::Disconnecting) {
+            // Idempoten: stop worker sudah berjalan; jangan kirim
+            // stop berulang (temuan lapangan 11 Desember 2026).
+            self.push_log_debug("disconnect diabaikan: sudah Disconnecting".into());
+            return;
+        }
         if self.tun_session_active() {
             self.trace = None;
             self.apply(Event::Disconnect);
+            self.disconnect_started = Some(Instant::now());
+            self.disconnect_timeout_checked = None;
             self.begin_tun_stop();
             self.push_log("memutuskan TUN lewat helper…".into());
             self.sync_system_proxy();
@@ -1688,13 +1814,18 @@ impl UsqueApp {
             vec![self.settings.sni_bug.trim().to_string()]
         };
         let endpoint = self.settings.endpoint_v4.clone();
+        let zero_trust = self
+            .store
+            .active_account()
+            .map(|a| a.kind == AccountKind::ZeroTrust)
+            .unwrap_or(false);
         let config_path = self.active_config_path();
         let (tx, rx) = std::sync::mpsc::channel::<DiagMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
         self.diag_rx = Some(rx);
         self.push_log("diagnosa otomatis dimulai…".into());
         std::thread::spawn(move || {
-            let plan = plan_attempts(&endpoint, &candidates);
+            let plan = plan_attempts_for(&endpoint, &candidates, zero_trust);
             let mut winner = None;
             for (i, attempt) in plan.iter().enumerate() {
                 let local_port = 11081 + i as u16;
@@ -2014,6 +2145,19 @@ impl UsqueApp {
                                         ev.code.as_deref().unwrap_or("error"),
                                         ev.message.as_deref().unwrap_or("")
                                     );
+                                    // Akun ZT + key mismatch =
+                                    // enrollment belum lengkap: beri
+                                    // jalan keluar, bukan error mentah.
+                                    let kind = self
+                                        .store
+                                        .active_account()
+                                        .map(|a| a.kind)
+                                        .unwrap_or(AccountKind::Warp);
+                                    let classified = connect_error_message(kind, &detail);
+                                    if classified != detail {
+                                        self.push_log_warn(format!("connect gagal: {classified}"));
+                                        self.notice = Some(classified);
+                                    }
                                     self.apply(Event::CoreError(detail));
                                     self.sync_system_proxy();
                                 }
@@ -2051,6 +2195,67 @@ impl UsqueApp {
             }
             if keep {
                 self.tun_rx = Some(rx);
+            }
+        }
+        // Timeout disconnect: helper tidak mengonfirmasi berhenti
+        // dalam 20 dtk -> query status; bila helper sudah tidak
+        // punya sesi, paksa Disconnected lokal (temuan lapangan
+        // 11 Desember 2026: stuck Disconnecting).
+        if matches!(self.state, usque_logic::State::Disconnecting) {
+            let started = self.disconnect_started.get_or_insert_with(Instant::now);
+            let last_check = self.disconnect_timeout_checked;
+            let due = started.elapsed() >= Duration::from_secs(20)
+                && last_check
+                    .map(|t| t.elapsed() >= Duration::from_secs(20))
+                    .unwrap_or(true);
+            if due {
+                self.disconnect_timeout_checked = Some(Instant::now());
+                if let Some(tx) = self.tun_tx.clone() {
+                    std::thread::spawn(move || {
+                        let client = HelperClient::from_env();
+                        let msg = match client.status() {
+                            Ok(resp) => match map_helper_state(&resp) {
+                                HelperOutcome::Disconnected { .. } => TunMsg::StopTimeoutStatus {
+                                    session_gone: true,
+                                    cleanup_failed: None,
+                                    detail: "helper disconnected".into(),
+                                },
+                                HelperOutcome::Error { stage, detail } => {
+                                    TunMsg::StopTimeoutStatus {
+                                        session_gone: true,
+                                        cleanup_failed: None,
+                                        detail: format!("[{stage}] {detail}"),
+                                    }
+                                }
+                                HelperOutcome::CleanupFailed { detail } => {
+                                    TunMsg::StopTimeoutStatus {
+                                        session_gone: false,
+                                        cleanup_failed: Some(detail),
+                                        detail: "cleanup gagal".into(),
+                                    }
+                                }
+                                HelperOutcome::Connected { .. } => TunMsg::StopTimeoutStatus {
+                                    session_gone: false,
+                                    cleanup_failed: None,
+                                    detail: "helper masih connected".into(),
+                                },
+                                HelperOutcome::InProgress { stage, .. } => {
+                                    TunMsg::StopTimeoutStatus {
+                                        session_gone: false,
+                                        cleanup_failed: None,
+                                        detail: format!("helper sibuk: {stage}"),
+                                    }
+                                }
+                            },
+                            Err(e) => TunMsg::StopTimeoutStatus {
+                                session_gone: e.is_missing(),
+                                cleanup_failed: None,
+                                detail: e.user_message(),
+                            },
+                        };
+                        tx.send(msg);
+                    });
+                }
             }
         }
         if let Some(rx) = self.trace_rx.take() {
@@ -2094,7 +2299,49 @@ impl UsqueApp {
             match rx.try_recv() {
                 Ok(result) => {
                     request_repaint = true;
-                    if self.license_applying {
+                    if self.enroll_applying {
+                        // Hasil `enroll` device key Zero Trust.
+                        self.enroll_applying = false;
+                        let account_id = self.register_account_id.take();
+                        self.account_busy = None;
+                        match result {
+                            Ok(_) => {
+                                if let Some(id) = &account_id {
+                                    if let Some(acc) =
+                                        self.store.accounts.iter_mut().find(|a| &a.id == id)
+                                    {
+                                        acc.enrolled = true;
+                                    }
+                                    self.persist_store();
+                                }
+                                self.notice = Some(
+                                    "Device key Zero Trust ter-enroll. Akun siap dipakai.".into(),
+                                );
+                                self.push_log("enroll: device key terdaftar".into());
+                                if self.wizard_active {
+                                    self.identity_phase = identity_phase_on_submit_end();
+                                    self.wizard_reconcile_identity();
+                                }
+                                if self.pending_connect_after_enroll {
+                                    self.pending_connect_after_enroll = false;
+                                    self.connect();
+                                }
+                            }
+                            Err(e) => {
+                                let redacted = redact_secrets(&e);
+                                self.push_log_warn(format!("enroll device key gagal: {redacted}"));
+                                self.notice = Some(
+                                    "Enroll device key gagal; akun ditandai belum valid. Tekan tombol Perbarui enrollment di Akun & Profil untuk mencoba lagi."
+                                        .into(),
+                                );
+                                self.pending_connect_after_enroll = false;
+                                if self.wizard_active {
+                                    self.identity_phase = identity_phase_on_submit_end();
+                                    self.wizard_reconcile_identity();
+                                }
+                            }
+                        }
+                    } else if self.license_applying {
                         // Hasil `account set`: akun gratis tetap ada
                         // apa pun hasilnya; lisensi gagal = peringatan.
                         self.license_applying = false;
@@ -2130,6 +2377,7 @@ impl UsqueApp {
                     } else {
                         match result {
                             Ok(_) => {
+                                let was_zt = self.register_zt;
                                 self.register_zt = false;
                                 // Config akun yang baru register: 0600.
                                 let cfg = self
@@ -2139,29 +2387,58 @@ impl UsqueApp {
                                     .map(paths::account_config_path)
                                     .unwrap_or_else(|| self.active_config_path());
                                 set_config_permissions(&cfg);
-                                self.apply(Event::RegisterOk);
-                                self.notice = Some("Akun WARP terdaftar.".into());
-                                if let Some(key) = self.license_pending.clone() {
-                                    // Pasang lisensi ke akun yang baru
-                                    // register (wizard maupun layar Akun).
-                                    self.license_applying = true;
+                                if was_zt {
+                                    // Register --jwt saja belum
+                                    // mendaftarkan device key: enroll
+                                    // wajib menyusul (temuan lapangan
+                                    // 11 Desember 2026).
+                                    let account_id =
+                                        self.register_account_id.clone().unwrap_or_default();
+                                    self.notice = Some(
+                                        "Akun Zero Trust terdaftar; enroll device key…".into(),
+                                    );
+                                    self.push_log(
+                                        "register Zero Trust sukses; enroll device key…".into(),
+                                    );
+                                    self.enroll_applying = true;
+                                    let device_name = self
+                                        .store
+                                        .account(&account_id)
+                                        .map(|a| a.name.clone())
+                                        .unwrap_or_default();
                                     self.register_rx = Some(run_once(
                                         paths::core_binary(),
                                         cfg,
-                                        build_account_set_args(&key),
+                                        build_enroll_args(&device_name),
                                         self.wake_ctx(),
                                     ));
-                                    self.push_log("memasang license key WARP+…".into());
-                                } else {
-                                    self.account_busy = None;
-                                    self.register_account_id = None;
                                     if self.wizard_active {
                                         self.identity_phase = identity_phase_on_submit_end();
-                                        self.wizard_reconcile_identity();
                                     }
-                                }
-                                if self.wizard_active && self.license_applying {
-                                    self.identity_phase = identity_phase_on_submit_end();
+                                } else {
+                                    self.notice = Some("Akun WARP terdaftar.".into());
+                                    if let Some(key) = self.license_pending.clone() {
+                                        // Pasang lisensi ke akun yang baru
+                                        // register (wizard maupun layar Akun).
+                                        self.license_applying = true;
+                                        self.register_rx = Some(run_once(
+                                            paths::core_binary(),
+                                            cfg,
+                                            build_account_set_args(&key),
+                                            self.wake_ctx(),
+                                        ));
+                                        self.push_log("memasang license key WARP+…".into());
+                                    } else {
+                                        self.account_busy = None;
+                                        self.register_account_id = None;
+                                        if self.wizard_active {
+                                            self.identity_phase = identity_phase_on_submit_end();
+                                            self.wizard_reconcile_identity();
+                                        }
+                                    }
+                                    if self.wizard_active && self.license_applying {
+                                        self.identity_phase = identity_phase_on_submit_end();
+                                    }
                                 }
                             }
                             Err(e) => {
@@ -2177,8 +2454,15 @@ impl UsqueApp {
                                     ));
                                     self.notice = Some(zero_trust_failure_advice(kind).into());
                                 }
+                                let was_zt = self.register_zt;
                                 self.register_zt = false;
-                                self.apply(Event::RegisterErr(redacted));
+                                // Register gagal bukan kegagalan sesi:
+                                // sesi TUN/proxy yang berjalan tidak
+                                // boleh ikut Error. Saran ZT di atas
+                                // (token baru) tidak ditimpa pesan umum.
+                                if !was_zt {
+                                    self.notice = Some(format!("Register gagal: {redacted}"));
+                                }
                                 if self.wizard_active {
                                     // Hasil belum pasti: tawarkan Periksa
                                     // hasil sebelum Register lagi.
@@ -2328,8 +2612,19 @@ impl UsqueApp {
                     };
                     self.apply(Event::HelperError(shown));
                 }
-                // Pesan helper ditampilkan apa adanya.
-                self.notice = Some(detail);
+                // Klasifikasi error connect: akun ZT dengan key
+                // mismatch diarahkan ke Perbarui enrollment, bukan
+                // pesan core mentah (temuan lapangan 11 Des 2026).
+                let kind = self
+                    .store
+                    .active_account()
+                    .map(|a| a.kind)
+                    .unwrap_or(AccountKind::Warp);
+                let classified = connect_error_message(kind, &detail);
+                if classified != detail {
+                    self.push_log_warn(format!("connect gagal: {classified}"));
+                }
+                self.notice = Some(classified);
                 self.clear_tun_session();
                 false
             }
@@ -2426,6 +2721,34 @@ impl UsqueApp {
                 self.notice = Some(format!("Cleanup TUN sebelumnya belum tuntas: {detail}"));
                 self.clear_tun_session();
                 false
+            }
+            TunMsg::StopTimeoutStatus {
+                session_gone,
+                cleanup_failed,
+                detail,
+            } => {
+                if !matches!(self.state, usque_logic::State::Disconnecting) {
+                    return true;
+                }
+                if let Some(detail) = cleanup_failed {
+                    self.apply(Event::CleanupErr(detail.clone()));
+                    self.notice = Some(format!("Cleanup TUN gagal: {detail}"));
+                    self.clear_tun_session();
+                    return false;
+                }
+                if session_gone {
+                    self.push_log_warn(format!(
+                        "helper tidak mengonfirmasi berhenti dalam 20 detik; status helper menunjukkan tidak ada sesi TUN ({detail}) — state lokal dipaksa Terputus"
+                    ));
+                    self.apply(Event::CleanupOk);
+                    self.trace = None;
+                    self.clear_tun_session();
+                    return false;
+                }
+                self.push_log_debug(format!(
+                    "timeout disconnect: helper masih sibuk ({detail}); menunggu lagi"
+                ));
+                true
             }
             TunMsg::StartupIdle => {
                 self.clear_tun_session();
@@ -3604,10 +3927,12 @@ impl UsqueApp {
                     ui.horizontal(|ui| {
                         if ui.button("Putuskan & ganti profil").clicked() {
                             self.switch_pending = None;
+                            // Profil berganti hanya sesudah sesi
+                            // benar-benar Disconnected (apply()).
+                            self.pending_profile_switch = Some(pending.clone());
                             self.disconnect();
-                            self.apply_profile_switch(&pending);
                             self.notice = Some(format!(
-                                "Profil aktif sekarang '{pending_name}'. Tekan Hubungkan untuk memakai profil ini."
+                                "Memutuskan sesi… profil '{pending_name}' aktif sesudah terputus."
                             ));
                         }
                         if ui.button("Batal").clicked() {
@@ -3890,6 +4215,8 @@ impl UsqueApp {
                 ui.label(acc.kind.label_id());
                 ui.label(if valid {
                     "✓ config valid"
+                } else if acc.needs_enrollment() && self.account_config_file_valid(acc) {
+                    "✗ belum enroll device key"
                 } else {
                     "✗ config belum valid"
                 });
@@ -3922,7 +4249,15 @@ impl UsqueApp {
                     if ui.button("Ganti nama").clicked() {
                         self.rename_account = Some((acc.id.clone(), acc.name.clone()));
                     }
+                    if acc.needs_enrollment()
+                        && self.account_config_file_valid(acc)
+                        && self.account_busy.is_none()
+                        && ui.button("Perbarui enrollment").clicked()
+                    {
+                        self.start_enroll(&acc.id);
+                    }
                     if !valid
+                        && !acc.needs_enrollment()
                         && self.account_busy.is_none()
                         && ui.button("Register ulang").clicked()
                     {
@@ -4705,6 +5040,79 @@ mod startup_sync_tests {
         assert_eq!(app.switch_pending.as_deref(), Some(p2.id.as_str()));
         // Profil aktif belum berubah sebelum konfirmasi.
         assert_eq!(app.store.active_profile().unwrap().id, "profil-utama");
+    }
+
+    #[test]
+    fn profile_switch_executes_after_disconnected() {
+        // Temuan lapangan 11 Desember 2026: ganti profil saat sesi
+        // TUN disconnecting stuck. Profil hanya berganti sesudah
+        // Disconnected; disconnect berulang idempoten.
+        let mut app = UsqueApp {
+            store: migrate_legacy(Some(Settings::default()), true, 1),
+            ..UsqueApp::default()
+        };
+        let p2 = app
+            .store
+            .add_profile("Lain", "akun-utama", Settings::default())
+            .unwrap();
+        app.state = usque_logic::State::Connected {
+            mode: Mode::Tun,
+            since_unix: 1,
+        };
+        // Konfirmasi putus: pending switch + Disconnecting.
+        app.pending_profile_switch = Some(p2.id.clone());
+        app.apply(Event::Disconnect);
+        assert_eq!(app.state, usque_logic::State::Disconnecting);
+        assert_eq!(app.store.active_profile().unwrap().id, "profil-utama");
+        // Disconnect lagi: idempoten, tanpa transisi ditolak.
+        app.disconnect();
+        app.apply(Event::Disconnect);
+        assert_eq!(app.state, usque_logic::State::Disconnecting);
+        // Minta profil lain saat Disconnecting: yang terbaru menang.
+        let p3 = app
+            .store
+            .add_profile("Ketiga", "akun-utama", Settings::default())
+            .unwrap();
+        app.request_profile_switch(&p3.id);
+        assert_eq!(app.pending_profile_switch.as_deref(), Some(p3.id.as_str()));
+        // Helper mengonfirmasi berhenti: switch dieksekusi.
+        app.apply(Event::CleanupOk);
+        assert_eq!(app.state, usque_logic::State::Disconnected);
+        assert_eq!(app.store.active_profile().unwrap().id, p3.id);
+        assert!(app.pending_profile_switch.is_none());
+    }
+
+    #[test]
+    fn register_while_connected_does_not_touch_session() {
+        // Register adalah operasi akun: state sesi tidak berubah
+        // dan tidak ada transisi ditolak di log.
+        let mut app = UsqueApp {
+            store: migrate_legacy(Some(Settings::default()), true, 1),
+            ..UsqueApp::default()
+        };
+        app.state = usque_logic::State::Connected {
+            mode: Mode::Tun,
+            since_unix: 1,
+        };
+        app.start_account_register(
+            "akun-utama",
+            IdentityMethod::ZeroTrust,
+            Some("a.b.c".into()),
+        );
+        assert!(matches!(
+            app.state,
+            usque_logic::State::Connected {
+                mode: Mode::Tun,
+                ..
+            }
+        ));
+        assert!(
+            !app.log.iter().any(|e| e.text.contains("transisi ditolak")),
+            "register saat Connected tidak boleh menolak transisi: {:?}",
+            app.log.iter().map(|e| &e.text).collect::<Vec<_>>()
+        );
+        // Akun ZT yang register ulang ditandai belum enrolled.
+        assert!(app.store.account("akun-utama").unwrap().needs_enrollment());
     }
 
     #[test]

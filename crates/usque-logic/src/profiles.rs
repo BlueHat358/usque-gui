@@ -43,6 +43,22 @@ pub struct Account {
     /// `config.json` (akun utama migrasi) atau
     /// `accounts/<id>/config.json`.
     pub config_rel: String,
+    /// Device key sudah ter-enroll ke akun (core `enroll` sukses).
+    /// Wajib true untuk Zero Trust agar handshake MASQUE diterima;
+    /// register --jwt saja tidak mendaftarkan device key (temuan
+    /// lapangan 11 Desember 2026). Akun personal tidak memakai
+    /// flag ini. Default false: akun ZT lama (sebelum m9) terbaca
+    /// belum enrolled dan ditawari "Perbarui enrollment".
+    #[serde(default)]
+    pub enrolled: bool,
+}
+
+impl Account {
+    /// Akun Zero Trust yang device key-nya belum ter-enroll:
+    /// connect akan ditolak server sampai `enroll` dijalankan.
+    pub fn needs_enrollment(&self) -> bool {
+        self.kind == AccountKind::ZeroTrust && !self.enrolled
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +206,7 @@ impl ProfileStore {
             name,
             kind,
             created_at: now_unix,
+            enrolled: false,
         };
         self.accounts.push(account.clone());
         Ok(account)
@@ -335,6 +352,7 @@ pub fn migrate_legacy(
         id: "akun-utama".to_string(),
         name: "Akun utama".to_string(),
         kind: AccountKind::Warp,
+        enrolled: false,
         created_at: now_unix,
         config_rel: "config.json".to_string(),
     };

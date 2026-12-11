@@ -25,7 +25,7 @@ pub fn icon_kind(state: &State) -> TrayIconKind {
     match state {
         State::Connected { .. } => TrayIconKind::Connected,
         State::Disconnected => TrayIconKind::Disconnected,
-        State::Registering | State::Connecting { .. } | State::Disconnecting => TrayIconKind::Busy,
+        State::Connecting { .. } | State::Disconnecting => TrayIconKind::Busy,
         State::Error { .. } | State::CleanupFailed { .. } => TrayIconKind::Error,
     }
 }
@@ -182,9 +182,7 @@ pub fn on_tray_disconnect(state: &State) -> DisconnectAction {
         State::Connected { .. } | State::Connecting { .. } | State::CleanupFailed { .. } => {
             DisconnectAction::StartDisconnect
         }
-        State::Disconnected | State::Registering | State::Disconnecting | State::Error { .. } => {
-            DisconnectAction::Noop
-        }
+        State::Disconnected | State::Disconnecting | State::Error { .. } => DisconnectAction::Noop,
     }
 }
 
@@ -203,7 +201,7 @@ pub fn on_tray_quit(state: &State) -> QuitAction {
         | State::Connecting { .. }
         | State::Disconnecting
         | State::CleanupFailed { .. } => QuitAction::DisconnectThenQuit,
-        State::Disconnected | State::Registering | State::Error { .. } => QuitAction::QuitNow,
+        State::Disconnected | State::Error { .. } => QuitAction::QuitNow,
     }
 }
 

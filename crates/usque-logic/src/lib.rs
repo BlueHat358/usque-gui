@@ -1,6 +1,7 @@
 //! Logika murni Usque GUI — tanpa GUI, tanpa proses, tanpa jaringan.
 //! Semua keputusan yang bisa salah diuji di sini (PRD §12 unit Rust).
 
+pub mod connect_error;
 pub mod core_args;
 pub mod diagnosis;
 pub mod license;
@@ -18,7 +19,8 @@ pub mod uninstall;
 pub mod wizard;
 pub mod zt_callback;
 
-pub use diagnosis::{pick_winner, plan_attempts, Attempt};
+pub use connect_error::{classify_connect_error, connect_error_message, ConnectErrorKind};
+pub use diagnosis::{pick_winner, plan_attempts, plan_attempts_for, Attempt};
 pub use license::{
     classify_license_failure, license_failure_key, license_notice, LicenseFailureKind,
     LicenseNotice,
