@@ -121,6 +121,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Reset onboarding agar wizard first-run tampil lagi dari
+    /// langkah Intro: onboarding_done=false, wizard_step=Intro,
+    /// terms_accepted=false. Akun, profil, dan pengaturan jaringan
+    /// lain tidak disentuh — langkah Identitas wizard menawarkan
+    /// akun tersimpan.
+    pub fn reset_onboarding(&mut self) {
+        self.onboarding_done = false;
+        self.wizard_step = crate::wizard::WizardStep::Intro;
+        self.terms_accepted = false;
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.proxy_port == 0 {
             return Err("port proxy tidak boleh 0".into());
@@ -208,6 +219,29 @@ pub fn is_hostname_like(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_onboarding_reopens_wizard_and_keeps_settings() {
+        let mut s = Settings {
+            onboarding_done: true,
+            wizard_step: crate::wizard::WizardStep::Done,
+            terms_accepted: true,
+            sni_bug: "vn-oc.ruangguru.com".into(),
+            endpoint_v4: "162.159.197.2".into(),
+            proxy_port: 2080,
+            ..Settings::default()
+        };
+        s.reset_onboarding();
+        assert!(!s.onboarding_done);
+        assert_eq!(s.wizard_step, crate::wizard::WizardStep::Intro);
+        assert!(!s.terms_accepted);
+        // Pengaturan jaringan lain utuh.
+        assert_eq!(s.sni_bug, "vn-oc.ruangguru.com");
+        assert_eq!(s.endpoint_v4, "162.159.197.2");
+        assert_eq!(s.proxy_port, 2080);
+        // Wizard dibutuhkan lagi walau akun sudah registered.
+        assert!(crate::wizard::wizard_needed(s.onboarding_done, true, false));
+    }
 
     #[test]
     fn default_settings_are_safe() {

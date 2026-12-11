@@ -66,14 +66,17 @@ pub fn uninstall_confirmation_text(delete_config: bool) -> String {
     );
     if delete_config {
         text.push_str(
-            " Folder config ~/.config/usque-gui juga dihapus: akun WARP tersimpan \
-             dan pengaturan hilang; pemakaian berikutnya mulai dari wizard dan \
-             register baru.",
+            " Folder config ~/.config/usque-gui juga dihapus: akun WARP tersimpan, \
+             profil, dan pengaturan hilang; GUI berikutnya mulai dari nol termasuk \
+             wizard dan register baru.",
         );
     } else {
         text.push_str(
-            " Config dan akun WARP tersimpan di ~/.config/usque-gui TIDAK dihapus; \
-             install ulang nanti bisa langsung memakai akun yang sama.",
+            " Config, akun WARP tersimpan, profil, dan pengaturan di \
+             ~/.config/usque-gui TIDAK dihapus; GUI berikutnya langsung ke tampilan \
+             utama tanpa wizard, dan install ulang bisa langsung memakai akun yang \
+             sama. Wizard bisa dijalankan lagi kapan pun dari Pengaturan. Centang \
+             hapus config bila ingin mulai benar-benar dari nol termasuk wizard.",
         );
     }
     text.push_str(" Folder paket zip dan file unduhan tidak disentuh.");
@@ -133,8 +136,13 @@ mod tests {
         let keep = uninstall_confirmation_text(false);
         assert!(keep.contains("daemon helper"));
         assert!(keep.contains("TIDAK dihapus"));
+        // Tanpa hapus config: wizard tidak muncul lagi, tetapi bisa
+        // dijalankan lagi dari Pengaturan.
+        assert!(keep.contains("tanpa wizard"));
+        assert!(keep.contains("Jalankan wizard lagi") || keep.contains("dijalankan lagi"));
         let wipe = uninstall_confirmation_text(true);
         assert!(wipe.contains("akun WARP tersimpan"));
         assert!(wipe.contains("register baru"));
+        assert!(wipe.contains("dari nol termasuk wizard"));
     }
 }

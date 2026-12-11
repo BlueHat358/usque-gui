@@ -7,6 +7,16 @@ and this project adheres to
 
 ## [0.1.1] - 2026-12-11
 
+### Added
+
+- "Run wizard again" button in Settings and on the uninstall
+  completion screen: resets onboarding (step and terms) and
+  shows the first-run wizard again while keeping accounts,
+  profiles, and settings. The uninstall confirmation now spells
+  out that keeping the config means the next launch goes straight
+  to the main screen without the wizard, while wiping the config
+  starts from zero including the wizard.
+
 ### Fixed
 
 - TUN can now be installed from the AppImage alone: the AppImage

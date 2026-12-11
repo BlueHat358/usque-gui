@@ -1277,6 +1277,31 @@ impl UsqueApp {
         self.wizard_finish();
     }
 
+    /// Jalankan wizard lagi dari awal (tombol Pengaturan dan layar
+    /// selesai uninstall): reset onboarding, akun/profil/config
+    /// dipertahankan. Sesi aktif harus diputus dulu agar langkah
+    /// Tes wizard tidak bertabrakan dengan koneksi berjalan.
+    fn rerun_wizard(&mut self) {
+        if matches!(
+            self.state,
+            usque_logic::State::Connected { .. }
+                | usque_logic::State::Connecting { .. }
+                | usque_logic::State::Disconnecting
+        ) {
+            self.notice = Some("Putuskan koneksi dulu sebelum menjalankan wizard lagi.".into());
+            return;
+        }
+        self.settings.reset_onboarding();
+        self.persist_active_settings();
+        self.wizard_active = true;
+        self.wizard_step = WizardStep::Intro;
+        self.wizard_test_passed = false;
+        self.wizard_test_skipped = false;
+        self.identity_phase = IdentityPhase::Idle;
+        self.uninstall_done = None;
+        self.push_log("wizard dijalankan lagi atas permintaan user".into());
+    }
+
     /// Cari skrip install + folder artifact untuk tombol install
     /// wizard. Discovery murni di usque_logic::install_paths
     /// melayani layout zip (dist + ../scripts), AppImage
@@ -5308,6 +5333,18 @@ impl UsqueApp {
             }
         }
         ui.separator();
+        ui.separator();
+        ui.heading("Wizard");
+        ui.label(
+            "Wizard panduan awal (register, izin TUN, pengaturan, tes) \
+             bisa dijalankan lagi kapan pun. Akun, profil, dan \
+             pengaturan yang ada tetap dipertahankan; langkah \
+             Identitas menawarkan akun tersimpan.",
+        );
+        if ui.button("Jalankan wizard lagi").clicked() {
+            self.rerun_wizard();
+        }
+        ui.separator();
         self.ui_uninstall(ui);
     }
 
@@ -5335,10 +5372,15 @@ impl UsqueApp {
         ui.heading("Uninstall");
         if let Some(done) = self.uninstall_done.clone() {
             ui.label(done);
-            if ui.button("Keluar").clicked() {
-                self.allow_close = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Jalankan wizard lagi").clicked() {
+                    self.rerun_wizard();
+                }
+                if ui.button("Keluar").clicked() {
+                    self.allow_close = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
             return;
         }
         if self.uninstall_rx.is_some() || self.uninstall_pending {
@@ -5938,6 +5980,26 @@ mod tray_window_tests {
         }
         // Fase identitas awal mengikuti akun tersimpan.
         assert_eq!(app.identity_phase, identity_initial_phase(&facts));
+    }
+
+    #[test]
+    fn rerun_wizard_resets_onboarding_and_shows_intro() {
+        let mut app = UsqueApp::default();
+        app.settings.onboarding_done = true;
+        app.settings.terms_accepted = true;
+        app.settings.wizard_step = WizardStep::Done;
+        app.settings.sni_bug = "vn-oc.ruangguru.com".into();
+        app.wizard_active = false;
+        app.uninstall_done = Some("uninstall selesai".into());
+        app.rerun_wizard();
+        assert!(app.wizard_active);
+        assert_eq!(app.wizard_step, WizardStep::Intro);
+        assert!(!app.settings.onboarding_done);
+        assert!(!app.settings.terms_accepted);
+        assert_eq!(app.settings.wizard_step, WizardStep::Intro);
+        // Akun/pengaturan lain dipertahankan.
+        assert_eq!(app.settings.sni_bug, "vn-oc.ruangguru.com");
+        assert!(app.uninstall_done.is_none());
     }
 
     #[test]
