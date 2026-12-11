@@ -24,8 +24,9 @@ pub use license::{
 };
 pub use log::{render_filtered, LogEntry, LogFilter, LogLevel};
 pub use profiles::{
-    migrate_legacy, profile_switch_plan, validate_jwt, Account, AccountKind, Profile, ProfileStore,
-    ProfileSwitchPlan,
+    classify_zero_trust_register_failure, enrollment_url, migrate_legacy, normalize_team_domain,
+    profile_switch_plan, validate_jwt, zero_trust_failure_advice, Account, AccountKind, Profile,
+    ProfileStore, ProfileSwitchPlan, ZtRegisterFailure, ZERO_TRUST_CONSOLE_COMMAND,
 };
 pub use redact::redact_secrets;
 pub use settings::{ProxyType, Settings, Transport, Winner};

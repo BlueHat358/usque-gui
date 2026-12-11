@@ -351,6 +351,111 @@ pub fn migrate_legacy(
     }
 }
 
+/// Perintah console browser untuk mengambil team token dari halaman
+/// sukses enrollment Zero Trust (cara resmi di README core Diniboy).
+/// Ditampilkan apa adanya di GUI agar user bisa menyalinnya.
+pub const ZERO_TRUST_CONSOLE_COMMAND: &str =
+    "console.log(document.querySelector(\"meta[http-equiv='refresh']\").content.split(\"=\")[2])";
+
+/// Normalisasi input nama/domain tim Zero Trust menjadi host enrollment.
+///
+/// Tiga bentuk diterima:
+/// - nama tim polos (`namatim`) -> `namatim.cloudflareaccess.com`,
+/// - host penuh (`namatim.cloudflareaccess.com`),
+/// - URL penuh (`https://namatim.cloudflareaccess.com/warp`; path
+///   apa pun dibuang).
+///
+/// Mengembalikan `None` untuk input kosong, mengandung spasi, skema
+/// selain http/https, userinfo, atau label host yang rusak.
+pub fn normalize_team_domain(input: &str) -> Option<String> {
+    let t = input.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if lower.contains("://") {
+        return None;
+    } else {
+        lower.as_str()
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    // Port opsional: buang bila sufiks sesudah ':' terakhir numerik.
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let valid_label = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if !host.split('.').all(valid_label) {
+        return None;
+    }
+    // Nama tim polos (satu label) dilengkapi domain enrollment bawaan.
+    if !host.contains('.') {
+        return Some(format!("{host}.cloudflareaccess.com"));
+    }
+    Some(host.to_string())
+}
+
+/// Klasifikasi kegagalan register Zero Trust: token enrollment hanya
+/// berumur beberapa menit, jadi kegagalan berbau kedaluwarsa/token
+/// tidak valid diarahkan mengambil token baru.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZtRegisterFailure {
+    /// Pesan API menunjukkan token kedaluwarsa / tidak valid / ditolak.
+    TokenExpiredOrInvalid,
+    /// Kegagalan lain (jaringan, server, dll).
+    Other,
+}
+
+pub fn classify_zero_trust_register_failure(message: &str) -> ZtRegisterFailure {
+    let m = message.to_ascii_lowercase();
+    const PATTERNS: [&str; 8] = [
+        "expired",
+        "invalid token",
+        "token invalid",
+        "token is invalid",
+        "jwt",
+        "unauthorized",
+        "401",
+        "403",
+    ];
+    if PATTERNS.iter().any(|p| m.contains(p)) {
+        ZtRegisterFailure::TokenExpiredOrInvalid
+    } else {
+        ZtRegisterFailure::Other
+    }
+}
+
+/// Saran yang ditampilkan sesudah register Zero Trust gagal.
+pub fn zero_trust_failure_advice(kind: ZtRegisterFailure) -> &'static str {
+    match kind {
+        ZtRegisterFailure::TokenExpiredOrInvalid => {
+            "Token enrollment sudah kedaluwarsa atau tidak valid (umur token hanya beberapa menit). Ambil token baru lewat tombol Dapatkan token, lalu segera tempel dan tekan Register."
+        }
+        ZtRegisterFailure::Other => {
+            "Register gagal. Bila token diambil beberapa menit lalu, token mungkin kedaluwarsa — ambil yang baru lewat tombol Dapatkan token lalu segera Register."
+        }
+    }
+}
+
+/// URL halaman enrollment Zero Trust untuk host tim yang ternormalisasi.
+pub fn enrollment_url(host: &str) -> String {
+    format!("https://{host}/warp")
+}
+
 /// Validasi team token Zero Trust: JWT tiga bagian base64url.
 /// Pemeriksaan bentuk saja; kebenaran token dibuktikan core.
 pub fn validate_jwt(token: &str) -> Result<(), String> {
@@ -460,6 +565,104 @@ mod tests {
         assert!(validate_jwt("bukan-jwt").is_err());
         assert!(validate_jwt("a..c").is_err());
         assert!(validate_jwt("a b.c.d").is_err());
+    }
+
+    #[test]
+    fn team_domain_normalization() {
+        // Host polos diterima apa adanya (huruf kecil).
+        assert_eq!(
+            normalize_team_domain("namatim.cloudflareaccess.com").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(
+            normalize_team_domain("NamaTim.CloudflareAccess.com").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        // URL penuh: skema + path dibuang.
+        assert_eq!(
+            normalize_team_domain("https://namatim.cloudflareaccess.com/warp").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(
+            normalize_team_domain("http://namatim.cloudflareaccess.com/login/otp").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(
+            normalize_team_domain("namatim.cloudflareaccess.com/warp").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        // Spasi pinggir ditoleransi, spasi di tengah ditolak.
+        assert_eq!(
+            normalize_team_domain("  namatim.cloudflareaccess.com  ").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(normalize_team_domain("nama tim.cloudflareaccess.com"), None);
+        // Nama tim polos dilengkapi domain enrollment bawaan.
+        assert_eq!(
+            normalize_team_domain("namatim").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(
+            normalize_team_domain("NamaTim").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(
+            normalize_team_domain("https://namatim/warp").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        // Kosong ditolak.
+        assert_eq!(normalize_team_domain(""), None);
+        assert_eq!(normalize_team_domain("   "), None);
+        // Skema asing, userinfo, dan label rusak ditolak.
+        assert_eq!(
+            normalize_team_domain("ftp://namatim.cloudflareaccess.com"),
+            None
+        );
+        assert_eq!(
+            normalize_team_domain("https://user@namatim.cloudflareaccess.com"),
+            None
+        );
+        assert_eq!(normalize_team_domain("-namatim.cloudflareaccess.com"), None);
+        assert_eq!(normalize_team_domain("namatim..cloudflareaccess.com"), None);
+        // Port numerik dibuang; port non-numerik ditolak.
+        assert_eq!(
+            normalize_team_domain("namatim.cloudflareaccess.com:443").as_deref(),
+            Some("namatim.cloudflareaccess.com")
+        );
+        assert_eq!(
+            normalize_team_domain("namatim.cloudflareaccess.com:abc"),
+            None
+        );
+        // URL enrollment selalu https://<host>/warp.
+        assert_eq!(
+            enrollment_url("namatim.cloudflareaccess.com"),
+            "https://namatim.cloudflareaccess.com/warp"
+        );
+    }
+
+    #[test]
+    fn zero_trust_failure_classification() {
+        assert_eq!(
+            classify_zero_trust_register_failure("API errors: token expired"),
+            ZtRegisterFailure::TokenExpiredOrInvalid
+        );
+        assert_eq!(
+            classify_zero_trust_register_failure("Failed to register: 401 Unauthorized"),
+            ZtRegisterFailure::TokenExpiredOrInvalid
+        );
+        assert_eq!(
+            classify_zero_trust_register_failure("invalid JWT signature"),
+            ZtRegisterFailure::TokenExpiredOrInvalid
+        );
+        assert_eq!(
+            classify_zero_trust_register_failure("connection timed out"),
+            ZtRegisterFailure::Other
+        );
+        assert!(
+            zero_trust_failure_advice(ZtRegisterFailure::TokenExpiredOrInvalid)
+                .contains("Dapatkan token")
+        );
+        assert!(zero_trust_failure_advice(ZtRegisterFailure::Other).contains("kedaluwarsa"));
     }
 
     #[test]

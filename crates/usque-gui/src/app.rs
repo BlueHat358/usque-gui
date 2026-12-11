@@ -28,14 +28,86 @@ use usque_logic::wizard::{
     IdentityMethod, IdentityPhase, WizardFacts, WizardStep,
 };
 use usque_logic::{
-    classify_license_failure, format_bytes, format_rate, license_failure_key, license_notice,
-    migrate_legacy, parse_status_line, plan_attempts, plan_uninstall, profile_switch_plan,
-    rate_between, redact_secrets, render_filtered, session_total, transition,
-    uninstall_confirmation_text, validate_jwt, Account, AccountKind, Event, LicenseNotice,
-    LogEntry, LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory,
-    Settings, StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts,
-    UninstallStep, WarpStatus, Winner,
+    classify_license_failure, classify_zero_trust_register_failure, enrollment_url, format_bytes,
+    format_rate, license_failure_key, license_notice, migrate_legacy, normalize_team_domain,
+    parse_status_line, plan_attempts, plan_uninstall, profile_switch_plan, rate_between,
+    redact_secrets, render_filtered, session_total, transition, uninstall_confirmation_text,
+    validate_jwt, zero_trust_failure_advice, Account, AccountKind, Event, LicenseNotice, LogEntry,
+    LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory, Settings,
+    StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep,
+    WarpStatus, Winner, ZERO_TRUST_CONSOLE_COMMAND,
 };
+
+/// Panduan mendapatkan team token Zero Trust: field nama tim,
+/// tombol "Dapatkan token" membuka halaman enrollment, dan 3
+/// langkah ringkas mengambil token. Dipakai form Tambah Akun dan
+/// langkah Identitas wizard. Nama tim hanya untuk tombol buka;
+/// register cukup JWT valid. Mengembalikan true bila tombol
+/// "Dapatkan token" ditekan pada frame ini (pemanggil mengarahkan
+/// fokus ke field JWT + menampilkan pengingat token singkat).
+fn zero_trust_guide_ui(
+    ui: &mut egui::Ui,
+    team_name: &mut String,
+    open_fallback: &mut Option<String>,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label("Nama tim:");
+        ui.add(
+            egui::TextEdit::singleline(team_name)
+                .hint_text("namatim")
+                .desired_width(260.0),
+        );
+    });
+    let host = normalize_team_domain(team_name);
+    if !team_name.trim().is_empty() && host.is_none() {
+        ui.colored_label(
+            egui::Color32::from_rgb(200, 140, 40),
+            "Nama tim belum valid. Isi nama tim saja (mis. namatim), host penuh, atau URL https://…/warp.",
+        );
+    }
+    let url = host.as_deref().map(enrollment_url);
+    let mut opened = false;
+    ui.horizontal(|ui| {
+        let open = ui.add_enabled(url.is_some(), egui::Button::new("Dapatkan token"));
+        if open.clicked() {
+            if let Some(url) = &url {
+                opened = true;
+                match std::process::Command::new("xdg-open").arg(url).spawn() {
+                    Ok(_) => *open_fallback = None,
+                    Err(_) => *open_fallback = Some(url.clone()),
+                }
+            }
+        }
+        if let Some(url) = &url {
+            ui.label(egui::RichText::new(url).monospace().small());
+        }
+    });
+    if let Some(fallback_url) = open_fallback.clone() {
+        ui.colored_label(
+            egui::Color32::from_rgb(200, 140, 40),
+            "Browser tidak bisa dibuka otomatis. Buka URL ini manual:",
+        );
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&fallback_url).monospace());
+            if ui.button("Salin URL").clicked() {
+                ui.ctx().copy_text(fallback_url);
+            }
+        });
+    }
+    ui.label("1. Isi nama tim, klik Dapatkan token, lalu login SSO.");
+    ui.label("2. Di halaman sukses, jalankan perintah ini di console browser (F12 → Console):");
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(ZERO_TRUST_CONSOLE_COMMAND).monospace());
+            if ui.button("Salin perintah").clicked() {
+                ui.ctx().copy_text(ZERO_TRUST_CONSOLE_COMMAND.to_string());
+            }
+        });
+    });
+    ui.label("3. Tempel hasilnya (team token) ke field JWT di bawah dan segera Register.");
+    ui.label("Token hanya dipakai sekali untuk register dan tidak disimpan. Token bersifat rahasia sesaat — jangan dibagikan ke siapa pun.");
+    opened
+}
 
 fn backend_labels(backends: &[ProxyBackend]) -> String {
     backends
@@ -74,6 +146,9 @@ pub struct UsqueApp {
     new_account_method: IdentityMethod,
     new_account_license: String,
     new_account_jwt: String,
+    /// Domain tim Zero Trust di form tambah akun (hanya untuk tombol
+    /// buka halaman enrollment; register cukup JWT).
+    new_account_team_domain: String,
     new_account_import: String,
     /// Akun yang register-nya sedang berjalan (None = tidak ada).
     account_busy: Option<String>,
@@ -89,6 +164,21 @@ pub struct UsqueApp {
     switch_pending: Option<String>,
     /// Team token Zero Trust di wizard (sekali pakai, tidak disimpan).
     wizard_jwt_text: String,
+    /// Domain tim Zero Trust di wizard (hanya untuk tombol buka
+    /// halaman enrollment; register cukup JWT).
+    wizard_team_domain: String,
+    /// URL enrollment yang gagal dibuka otomatis (xdg-open gagal):
+    /// ditampilkan untuk dibuka manual + tombol salin.
+    zt_open_fallback: Option<String>,
+    /// Sesudah "Dapatkan token" ditekan: arahkan fokus ke field JWT
+    /// pada frame berikutnya (token enrollment berumur singkat).
+    zt_focus_jwt: bool,
+    /// Pengingat "token berumur singkat" tampil sesudah Dapatkan
+    /// token ditekan, sampai register dijalankan.
+    zt_token_pending: bool,
+    /// Register yang sedang berjalan memakai metode Zero Trust
+    /// (untuk saran ambil token baru bila gagal).
+    register_zt: bool,
     /// Nama akun pertama di wizard.
     wizard_account_name: String,
     screen: Screen,
@@ -294,6 +384,7 @@ impl UsqueApp {
             new_account_method: IdentityMethod::Free,
             new_account_license: String::new(),
             new_account_jwt: String::new(),
+            new_account_team_domain: String::new(),
             new_account_import: String::new(),
             account_busy: None,
             register_account_id: None,
@@ -305,6 +396,11 @@ impl UsqueApp {
             delete_profile_confirm: None,
             switch_pending: None,
             wizard_jwt_text: String::new(),
+            wizard_team_domain: String::new(),
+            zt_open_fallback: None,
+            zt_focus_jwt: false,
+            zt_token_pending: false,
+            register_zt: false,
             wizard_account_name: "Akun utama".to_string(),
             store,
             settings,
@@ -726,6 +822,8 @@ impl UsqueApp {
             acc.kind = kind;
         }
         self.persist_store();
+        self.register_zt = method == IdentityMethod::ZeroTrust;
+        self.zt_token_pending = false;
         self.account_busy = Some(account_id.to_string());
         self.register_account_id = Some(account_id.to_string());
         self.apply(Event::StartRegister);
@@ -1843,6 +1941,7 @@ impl UsqueApp {
                     } else {
                         match result {
                             Ok(_) => {
+                                self.register_zt = false;
                                 // Config akun yang baru register: 0600.
                                 let cfg = self
                                     .register_account_id
@@ -1879,7 +1978,18 @@ impl UsqueApp {
                             Err(e) => {
                                 self.account_busy = None;
                                 self.register_account_id = None;
-                                self.apply(Event::RegisterErr(redact_secrets(&e)));
+                                let redacted = redact_secrets(&e);
+                                if self.register_zt {
+                                    // Token enrollment berumur menit:
+                                    // arahkan ambil token baru.
+                                    let kind = classify_zero_trust_register_failure(&redacted);
+                                    self.push_log_warn(format!(
+                                        "register Zero Trust gagal ({kind:?}); saran token baru ditampilkan"
+                                    ));
+                                    self.notice = Some(zero_trust_failure_advice(kind).into());
+                                }
+                                self.register_zt = false;
+                                self.apply(Event::RegisterErr(redacted));
                                 if self.wizard_active {
                                     // Hasil belum pasti: tawarkan Periksa
                                     // hasil sebelum Register lagi.
@@ -2968,14 +3078,29 @@ impl UsqueApp {
             }
             IdentityMethod::ZeroTrust => {
                 ui.label("Register perangkat ke tim Zero Trust dengan team token (JWT) dari admin tim kamu. Token hanya dipakai sekali, tidak disimpan.");
+                if zero_trust_guide_ui(ui, &mut self.wizard_team_domain, &mut self.zt_open_fallback)
+                {
+                    self.zt_focus_jwt = true;
+                    self.zt_token_pending = true;
+                }
                 ui.horizontal(|ui| {
                     ui.label("Team token (JWT):");
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.wizard_jwt_text)
                             .password(true)
                             .hint_text("eyJ…"),
                     );
+                    if self.zt_focus_jwt {
+                        resp.request_focus();
+                        self.zt_focus_jwt = false;
+                    }
                 });
+                if self.zt_token_pending {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 140, 40),
+                        "Token berumur singkat — segera tempel dan tekan Register.",
+                    );
+                }
             }
         }
         ui.add_space(8.0);
@@ -3633,15 +3758,32 @@ impl UsqueApp {
                 });
             }
             IdentityMethod::ZeroTrust => {
+                if zero_trust_guide_ui(
+                    ui,
+                    &mut self.new_account_team_domain,
+                    &mut self.zt_open_fallback,
+                ) {
+                    self.zt_focus_jwt = true;
+                    self.zt_token_pending = true;
+                }
                 ui.horizontal(|ui| {
                     ui.label("Team token (JWT):");
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.new_account_jwt)
                             .password(true)
                             .hint_text("eyJ…"),
                     );
+                    if self.zt_focus_jwt {
+                        resp.request_focus();
+                        self.zt_focus_jwt = false;
+                    }
                 });
-                ui.label("Token hanya dipakai sekali untuk register, tidak disimpan.");
+                if self.zt_token_pending {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(200, 140, 40),
+                        "Token berumur singkat — segera tempel dan tekan Register.",
+                    );
+                }
             }
         }
         let busy = self.account_busy.is_some();
