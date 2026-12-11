@@ -62,6 +62,57 @@ pub fn pick_artifact_dir(
         .find(|p| has_helper_binaries(p, exists))
 }
 
+/// Apakah path berada di bawah mount FUSE AppImage
+/// (/tmp/.mount*): mount itu privat untuk user pemasang sehingga
+/// proses root (helper) tidak bisa membacanya, dan path-nya
+/// berubah tiap run. Path seperti itu tidak boleh dikirim ke
+/// helper sebagai core_path.
+pub fn is_appimage_mount_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    let first = comps.next();
+    let second = comps.next();
+    matches!(
+        (first, second),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(c))
+        ) if c == "tmp"
+    ) && matches!(
+        comps.next(),
+        Some(std::path::Component::Normal(name)) if name.to_string_lossy().starts_with(".mount")
+    )
+}
+
+/// Kandidat core terpasang (root-owned hasil install skrip/AUR)
+/// untuk di-spawn helper root, terurut prioritas.
+pub fn installed_core_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/local/bin/usque-core"),
+        PathBuf::from("/usr/lib/usque-gui/usque-core"),
+    ]
+}
+
+/// Pilih core_path yang dikirim GUI ke helper TUN: core terpasang
+/// lebih dulu (helper root hanya boleh men-spawn core root-owned
+/// yang terbaca root), discovery GUI hanya cadangan dan tidak
+/// pernah path mount AppImage. Mengembalikan None bila tidak ada
+/// kandidat yang layak (pemanggil memakai discovery apa adanya
+/// agar helper memberi error jujur).
+pub fn resolve_helper_core_path(
+    discovered: &Path,
+    exists: &impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    for cand in installed_core_candidates() {
+        if exists(&cand) {
+            return Some(cand);
+        }
+    }
+    if !is_appimage_mount_path(discovered) && exists(discovered) {
+        return Some(discovered.to_path_buf());
+    }
+    None
+}
+
 /// Path exe untuk Exec handler callback Zero Trust. Di dalam
 /// AppImage, `current_exe` menunjuk path mount sementara
 /// (/tmp/.mount*) yang hilang sesudah AppImage ditutup; env
@@ -325,6 +376,45 @@ mod tests {
             dist,
             Some(PathBuf::from("/tmp/.mountX/usr/bin/../lib/usque-gui"))
         );
+    }
+
+    #[test]
+    fn helper_core_prefers_installed_over_appimage_mount() {
+        // Laporan lapangan v0.1.2: GUI AppImage mengirim core_path
+        // mount; helper root tidak bisa membacanya. Core terpasang
+        // harus menang.
+        let discovered = Path::new("/tmp/.mount_usque-iJCNCF/usr/lib/usque-gui/usque-core");
+        let files: HashSet<PathBuf> = [
+            PathBuf::from("/usr/lib/usque-gui/usque-core"),
+            discovered.to_path_buf(),
+        ]
+        .into_iter()
+        .collect();
+        let exists = exists_in(files);
+        assert_eq!(
+            resolve_helper_core_path(discovered, &exists),
+            Some(PathBuf::from("/usr/lib/usque-gui/usque-core"))
+        );
+        assert!(is_appimage_mount_path(discovered));
+        assert!(!is_appimage_mount_path(Path::new(
+            "/usr/lib/usque-gui/usque-core"
+        )));
+    }
+
+    #[test]
+    fn helper_core_falls_back_to_discovery_outside_mount() {
+        let discovered = Path::new("/home/u/pkg/dist/usque-core");
+        let files: HashSet<PathBuf> = [discovered.to_path_buf()].into_iter().collect();
+        let exists = exists_in(files);
+        assert_eq!(
+            resolve_helper_core_path(discovered, &exists),
+            Some(discovered.to_path_buf())
+        );
+        // Mount tanpa core terpasang: tidak ada kandidat layak.
+        let mount = Path::new("/tmp/.mountX/usr/lib/usque-gui/usque-core");
+        let files2: HashSet<PathBuf> = [mount.to_path_buf()].into_iter().collect();
+        let exists2 = exists_in(files2);
+        assert_eq!(resolve_helper_core_path(mount, &exists2), None);
     }
 
     #[test]

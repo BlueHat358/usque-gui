@@ -3,6 +3,8 @@
 //! SEBELUM helper dicopot, dan config hanya dihapus bila pengguna
 //! memilihnya eksplisit.
 
+use std::path::{Path, PathBuf};
+
 /// Satu langkah uninstall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UninstallStep {
@@ -54,15 +56,78 @@ pub fn plan_uninstall(facts: &UninstallFacts) -> Option<Vec<UninstallStep>> {
     Some(steps)
 }
 
+/// Semua path artefak yang dicabut uninstall (sistem + per-user +
+/// state callback + cache staging), tanpa folder config itu
+/// sendiri (config hanya dihapus bila pengguna mencentangnya).
+/// Daftar ini dipakai GUI untuk menampilkan yang akan dicabut
+/// sebelum konfirmasi dan memverifikasi sesudahnya; skrip
+/// uninstall wajib mencabut path yang sama.
+pub fn uninstall_removed_paths(home: &Path, config_dir: &Path, cache_dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = [
+        "/usr/lib/usque-gui",
+        "/usr/local/bin/usque-core",
+        "/usr/local/bin/usque-gui",
+        "/usr/local/bin/usque-helper",
+        "/usr/lib/systemd/system/usque-helper.service",
+        "/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy",
+        "/etc/polkit-1/rules.d/49-usque-gui.rules",
+        "/usr/share/applications/usque-gui.desktop",
+        "/usr/share/applications/usque-gui-zt.desktop",
+        "/usr/share/icons/hicolor/scalable/apps/usque-gui.svg",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    for sz in [256, 128, 64, 48, 32] {
+        paths.push(PathBuf::from(format!(
+            "/usr/share/icons/hicolor/{sz}x{sz}/apps/usque-gui.png"
+        )));
+    }
+    // Artefak per-user yang dibuat GUI (handler callback ZT,
+    // salinan entri menu mode zip, cache staging install, dan
+    // file state callback di folder config).
+    paths.push(home.join(".local/share/applications/usque-gui-zt.desktop"));
+    paths.push(home.join(".local/share/applications/usque-gui.desktop"));
+    paths.push(cache_dir.to_path_buf());
+    paths.push(config_dir.join("zt-pending.json"));
+    paths.push(config_dir.join("zt-token.txt"));
+    paths.push(config_dir.join("gui.lock"));
+    paths
+}
+
+/// Ringkasan verifikasi uninstall: pisahkan path yang ada sebelum
+/// uninstall menjadi yang benar-benar terhapus dan yang masih
+/// tersisa sesudahnya.
+pub fn uninstall_summary(
+    before: &[PathBuf],
+    exists_after: &impl Fn(&Path) -> bool,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut removed = Vec::new();
+    let mut remaining = Vec::new();
+    for p in before {
+        if exists_after(p) {
+            remaining.push(p.clone());
+        } else {
+            removed.push(p.clone());
+        }
+    }
+    (removed, remaining)
+}
+
 /// Teks konfirmasi uninstall: menyebut persis yang dihapus dan yang
 /// tidak, agar keputusan pengguna berdasarkan fakta.
 pub fn uninstall_confirmation_text(delete_config: bool) -> String {
     let mut text = String::from(
         "Uninstall akan menghapus dari sistem: daemon helper TUN, unit systemd \
          usque-helper, policy polkit, rule polkit tanpa-prompt, binary terpasang \
-         di /usr/lib/usque-gui, dan tautan /usr/local/bin/usque-gui. Koneksi yang \
-         sedang berjalan diputuskan dan dibersihkan dulu. Password admin diminta \
-         sekali lewat prompt sistem.",
+         di /usr/lib/usque-gui (termasuk core terpasang usque-core yang dipakai \
+         TUN), tautan /usr/local/bin/usque-gui, /usr/local/bin/usque-core, dan \
+         /usr/local/bin/usque-helper bila ada, entri menu + ikon sistem, handler \
+         callback Zero Trust sistem dan per-user \
+         (~/.local/share/applications/usque-gui-zt.desktop), cache staging \
+         ~/.cache/usque-gui, dan file state callback (zt-pending.json, \
+         zt-token.txt, gui.lock). Koneksi yang sedang berjalan diputuskan dan \
+         dibersihkan dulu. Password admin diminta sekali lewat prompt sistem.",
     );
     if delete_config {
         text.push_str(
@@ -132,9 +197,57 @@ mod tests {
     }
 
     #[test]
+    fn removed_paths_cover_system_and_per_user_artifacts() {
+        let paths = uninstall_removed_paths(
+            Path::new("/home/u"),
+            Path::new("/home/u/.config/usque-gui"),
+            Path::new("/home/u/.cache/usque-gui"),
+        );
+        for expected in [
+            "/usr/lib/usque-gui",
+            "/usr/local/bin/usque-core",
+            "/usr/local/bin/usque-gui",
+            "/usr/local/bin/usque-helper",
+            "/usr/lib/systemd/system/usque-helper.service",
+            "/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy",
+            "/etc/polkit-1/rules.d/49-usque-gui.rules",
+            "/usr/share/applications/usque-gui.desktop",
+            "/usr/share/applications/usque-gui-zt.desktop",
+            "/home/u/.local/share/applications/usque-gui-zt.desktop",
+            "/home/u/.cache/usque-gui",
+            "/home/u/.config/usque-gui/zt-pending.json",
+            "/home/u/.config/usque-gui/zt-token.txt",
+            "/home/u/.config/usque-gui/gui.lock",
+        ] {
+            assert!(
+                paths.contains(&PathBuf::from(expected)),
+                "path hilang dari daftar uninstall: {expected}"
+            );
+        }
+        // Folder config itu sendiri bukan bagian daftar (opt-in).
+        assert!(!paths.contains(&PathBuf::from("/home/u/.config/usque-gui")));
+    }
+
+    #[test]
+    fn summary_splits_removed_and_remaining() {
+        let before = vec![
+            PathBuf::from("/usr/lib/usque-gui"),
+            PathBuf::from("/home/u/.cache/usque-gui"),
+        ];
+        let (removed, remaining) = uninstall_summary(&before, &|p: &Path| {
+            p == Path::new("/home/u/.cache/usque-gui")
+        });
+        assert_eq!(removed, vec![PathBuf::from("/usr/lib/usque-gui")]);
+        assert_eq!(remaining, vec![PathBuf::from("/home/u/.cache/usque-gui")]);
+    }
+
+    #[test]
     fn confirmation_names_what_is_removed() {
         let keep = uninstall_confirmation_text(false);
         assert!(keep.contains("daemon helper"));
+        assert!(keep.contains("core terpasang"));
+        assert!(keep.contains("usque-gui-zt.desktop"));
+        assert!(keep.contains(".cache/usque-gui"));
         assert!(keep.contains("TIDAK dihapus"));
         // Tanpa hapus config: wizard tidak muncul lagi, tetapi bisa
         // dijalankan lagi dari Pengaturan.

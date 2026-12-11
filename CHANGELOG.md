@@ -5,6 +5,39 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-11
+
+### Fixed
+
+- TUN from the AppImage failed right after a successful helper
+  install: the GUI sent the helper a `core_path` inside the
+  AppImage FUSE mount (`/tmp/.mount*/usr/lib/usque-gui/usque-core`),
+  which the root helper cannot see (the mount is private to the
+  mounting user and changes every run). The GUI now sends the
+  installed, root-owned core (`/usr/local/bin/usque-core` or
+  `/usr/lib/usque-gui/usque-core`) for TUN starts, and the helper
+  itself falls back to its own installed sibling core whenever
+  the requested `core_path` is unreadable, inside an AppImage
+  mount, or not root-owned — it never spawns a core that is not
+  root-owned, executable, and not group/other-writable. The
+  fallback is logged in the start stage.
+- Duplicate "register: menjalankan core register…" log lines (and
+  a possible duplicate core register run) when register was
+  triggered twice in quick succession; a second register call
+  while an account operation is running is now ignored.
+- Uninstall now removes every artifact the new install paths
+  create: the installed core (`/usr/local/bin/usque-core` and
+  `/usr/lib/usque-gui/usque-core`), `/usr/local/bin/usque-helper`,
+  the per-user Zero Trust callback handler
+  (`~/.local/share/applications/usque-gui-zt.desktop`, plus its
+  `mimeapps.list` entries), the install staging cache
+  (`~/.cache/usque-gui`), and the callback state files
+  (`zt-pending.json`, `zt-token.txt`, `gui.lock`). The GUI
+  uninstall confirmation lists the files that will be removed,
+  the summary reports what was actually removed and anything
+  left behind, and the uninstall script verifies at the end
+  that no listed artifact remains.
+
 ## [0.1.2] - 2026-12-11
 
 ### Fixed

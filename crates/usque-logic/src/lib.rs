@@ -55,7 +55,10 @@ pub use trace::{parse_trace, TraceInfo, WarpStatus};
 pub use traffic::{
     format_bytes, format_rate, rate_between, session_total, RateHistory, TrafficRate, TrafficSample,
 };
-pub use uninstall::{plan_uninstall, uninstall_confirmation_text, UninstallFacts, UninstallStep};
+pub use uninstall::{
+    plan_uninstall, uninstall_confirmation_text, uninstall_removed_paths, uninstall_summary,
+    UninstallFacts, UninstallStep,
+};
 pub use zt_callback::{
     desktop_entry_points_to, parse_callback, render_desktop_entry, validate_callback, ZtCallback,
     ZtCallbackError, ZtEnrollmentSession, ZtPending, MAX_CALLBACK_LEN, ZT_CALLBACK_SCHEME,

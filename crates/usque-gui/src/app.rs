@@ -284,6 +284,9 @@ pub struct UsqueApp {
     uninstall_pending: bool,
     uninstall_rx: Option<Receiver<WizardInstallMsg>>,
     uninstall_done: Option<String>,
+    /// Path artefak yang ada sebelum uninstall berjalan; dipakai
+    /// ringkasan verifikasi sesudahnya.
+    uninstall_before: Vec<std::path::PathBuf>,
     // Tray StatusNotifier (F19): None bila host tidak tersedia.
     tray: Option<TrayHandle>,
     // Menu tray Keluar menunggu cleanup bersih sebelum proses keluar.
@@ -568,6 +571,7 @@ impl UsqueApp {
             uninstall_pending: false,
             uninstall_rx: None,
             uninstall_done: None,
+            uninstall_before: Vec::new(),
             tray: None,
             quit_pending: false,
             quit_started: None,
@@ -1132,6 +1136,15 @@ impl UsqueApp {
         method: IdentityMethod,
         secret: Option<String>,
     ) {
+        // Satu register per operasi: panggilan kedua selagi register
+        // berjalan (klik ganda / wizard + tombol) diabaikan agar
+        // tidak ada core register ganda dan log ganda.
+        if self.account_busy.is_some() {
+            self.push_log_debug(
+                "register: operasi akun lain masih berjalan; panggilan register diabaikan".into(),
+            );
+            return;
+        }
         let Some(account) = self.store.account(account_id).cloned() else {
             self.notice = Some("Akun tidak ditemukan.".into());
             return;
@@ -1753,8 +1766,22 @@ impl UsqueApp {
     /// hasil masuk lewat channel TunMsg (pola yang sama dengan proxy).
     fn connect_tun(&mut self) {
         let eff = self.effective_connect_settings();
-        let params =
-            StartTunParams::from_settings(&eff, paths::core_binary(), self.active_config_path());
+        // Core yang di-spawn helper root harus core terpasang
+        // (root-owned, terbaca root), bukan discovery GUI: dari
+        // AppImage discovery menunjuk mount FUSE privat user yang
+        // tidak terlihat root dan berubah tiap run (laporan
+        // lapangan v0.1.2).
+        let discovered = paths::core_binary();
+        let helper_core = usque_logic::install_paths::resolve_helper_core_path(
+            &discovered,
+            &|p: &std::path::Path| p.exists(),
+        )
+        .unwrap_or_else(|| discovered.clone());
+        self.push_log_debug(format!(
+            "TUN: core_path untuk helper = {}",
+            helper_core.display()
+        ));
+        let params = StartTunParams::from_settings(&eff, helper_core, self.active_config_path());
         self.apply(Event::Connect(Mode::Tun));
         let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
@@ -2250,6 +2277,19 @@ impl UsqueApp {
     }
 
     /// Mulai uninstall bersih (F22) sesudah konfirmasi dua langkah.
+    /// Path artefak uninstall yang benar-benar ada saat ini
+    /// (daftar murni usque_logic::uninstall_removed_paths).
+    fn existing_uninstall_paths() -> Vec<std::path::PathBuf> {
+        usque_logic::uninstall_removed_paths(
+            &paths::home_dir(),
+            &paths::config_dir(),
+            &paths::cache_dir(),
+        )
+        .into_iter()
+        .filter(|p| p.exists())
+        .collect()
+    }
+
     fn start_uninstall(&mut self) {
         let script = Self::uninstall_script_path();
         let facts = UninstallFacts {
@@ -2274,6 +2314,7 @@ impl UsqueApp {
         };
         self.uninstall_confirm = false;
         self.uninstall_done = None;
+        self.uninstall_before = Self::existing_uninstall_paths();
         self.push_log(format!(
             "uninstall dimulai: {} langkah{}",
             plan.len(),
@@ -2385,9 +2426,36 @@ impl UsqueApp {
                 WizardInstallMsg::Log(line) => self.push_log_debug(format!("uninstall: {line}")),
                 WizardInstallMsg::Done(Ok(())) => {
                     keep = false;
-                    let mut summary = String::from(
-                        "Uninstall selesai: daemon helper, unit systemd, policy + rule                          polkit, dan binary terpasang sudah dicopot.",
+                    // Verifikasi nyata: bandingkan path sebelum
+                    // uninstall dengan keadaan sesudahnya.
+                    let (removed, remaining) = usque_logic::uninstall_summary(
+                        &self.uninstall_before,
+                        &|p: &std::path::Path| p.exists(),
                     );
+                    let mut summary =
+                        format!("Uninstall selesai: {} artefak terhapus", removed.len());
+                    if !removed.is_empty() {
+                        summary.push_str(&format!(
+                            " ({})",
+                            removed
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    summary.push('.');
+                    if !remaining.is_empty() {
+                        summary.push_str(&format!(
+                            " Masih tersisa {}: {}.",
+                            remaining.len(),
+                            remaining
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
                     if self.uninstall_delete_config {
                         match std::fs::remove_dir_all(paths::config_dir()) {
                             Ok(()) => {
@@ -5438,6 +5506,22 @@ impl UsqueApp {
             return;
         }
         ui.label(uninstall_confirmation_text(self.uninstall_delete_config));
+        let existing = Self::existing_uninstall_paths();
+        if existing.is_empty() {
+            ui.label("Tidak ada artefak terpasang yang terdeteksi saat ini.");
+        } else {
+            ui.label(format!(
+                "File yang akan dicabut ({} terdeteksi):",
+                existing.len()
+            ));
+            egui::ScrollArea::vertical()
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    for p in &existing {
+                        ui.monospace(p.display().to_string());
+                    }
+                });
+        }
         ui.checkbox(
             &mut self.uninstall_delete_config,
             "Hapus juga config & akun WARP tersimpan",

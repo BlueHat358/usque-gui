@@ -623,12 +623,124 @@ pub fn parse_default_devs(route_output: &str) -> Vec<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedStart {
     pub core_path: PathBuf,
+    /// Catatan bila core_path request diganti core terpasang
+    /// (fallback pertahanan berlapis); pemanggil mencatatnya di
+    /// stage validasi agar terlihat di log GUI.
+    pub core_note: Option<String>,
     pub config_path: PathBuf,
     pub transport: Transport,
     pub sni: String,
     pub connect_port: u16,
     pub endpoint: IpAddr,
     pub dns: Vec<IpAddr>,
+}
+
+/// UID yang wajib memiliki core yang di-spawn helper: euid proses
+/// helper sendiri (root di produksi). Core milik user biasa tidak
+/// pernah di-spawn sebagai root.
+fn core_owner_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// Apakah path di bawah mount FUSE AppImage (/tmp/.mount*)? Mount
+/// itu privat untuk user pemasang: root tidak bisa membacanya dan
+/// path berubah tiap run.
+pub fn is_appimage_mount_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(c))
+        ) if c == "tmp"
+    ) && matches!(
+        comps.next(),
+        Some(std::path::Component::Normal(name)) if name.to_string_lossy().starts_with(".mount")
+    )
+}
+
+/// Periksa satu kandidat core untuk di-spawn root: absolut, file
+/// ada, executable, dimiliki `owner_uid`, dan bukan path mount
+/// AppImage. Mengembalikan alasan penolakan yang jujur.
+pub fn core_usable(path: &Path, owner_uid: u32) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("core_path harus absolut: {path:?}"));
+    }
+    if is_appimage_mount_path(path) {
+        return Err(format!(
+            "core_path di mount AppImage tidak terbaca root: {path:?}"
+        ));
+    }
+    let meta = std::fs::metadata(path).map_err(|_| format!("core_path tidak ada: {path:?}"))?;
+    if !meta.is_file() {
+        return Err(format!("core_path bukan file: {path:?}"));
+    }
+    if meta.mode() & 0o111 == 0 {
+        return Err(format!("core_path tidak executable: {path:?}"));
+    }
+    if meta.uid() != owner_uid {
+        return Err(format!(
+            "core_path dimiliki uid {}, bukan uid {} (helper tidak men-spawn core yang tidak root-owned): {path:?}",
+            meta.uid(),
+            owner_uid
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "core_path bisa ditulis group/other (mode {:04o}): {path:?}",
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Kandidat core terpasang milik helper: sibling exe helper lebih
+/// dulu (instalasi skrip: /usr/lib/usque-gui/usque-core di samping
+/// usque-helper), lalu path instalasi baku.
+pub fn sibling_core_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join("usque-core"));
+        }
+    }
+    out.push(PathBuf::from("/usr/lib/usque-gui/usque-core"));
+    out.push(PathBuf::from("/usr/local/bin/usque-core"));
+    out
+}
+
+/// Resolusi core yang benar-benar di-spawn: core_path request
+/// dipakai hanya bila lolos [`core_usable`]; selain itu core
+/// terpasang pertama yang lolos dipakai dengan catatan fallback.
+/// Bila tidak ada yang lolos, error menyebut alasan request dan
+/// ketiadaan core terpasang.
+pub fn resolve_core_path(
+    requested: &Path,
+    candidates: &[PathBuf],
+    owner_uid: u32,
+) -> Result<(PathBuf, Option<String>), String> {
+    match core_usable(requested, owner_uid) {
+        Ok(()) => Ok((requested.to_path_buf(), None)),
+        Err(reason) => {
+            for cand in candidates {
+                if cand == requested {
+                    continue;
+                }
+                if core_usable(cand, owner_uid).is_ok() {
+                    return Ok((
+                        cand.clone(),
+                        Some(format!(
+                            "core_path GUI tidak terbaca root ({reason}); memakai core terpasang {}",
+                            cand.display()
+                        )),
+                    ));
+                }
+            }
+            Err(format!(
+                "{reason}; core terpasang root-owned tidak ditemukan (pasang ulang helper)"
+            ))
+        }
+    }
 }
 
 /// SNI kosong (default core) atau hostname valid: charset [a-zA-Z0-9.-],
@@ -699,18 +811,15 @@ pub fn validate_start(p: &StartParams, caller_uid: u32) -> Result<ValidatedStart
             .map_err(|_| format!("entri dns bukan IP valid: {d:?}"))?;
         dns_ips.push(ip);
     }
-    let core = Path::new(core_path);
-    if !core.is_absolute() {
-        return Err(format!("core_path harus absolut: {core_path:?}"));
-    }
-    let core_meta =
-        std::fs::metadata(core).map_err(|_| format!("core_path tidak ada: {core_path:?}"))?;
-    if !core_meta.is_file() {
-        return Err(format!("core_path bukan file: {core_path:?}"));
-    }
-    if core_meta.mode() & 0o111 == 0 {
-        return Err(format!("core_path tidak executable: {core_path:?}"));
-    }
+    // Core yang di-spawn root harus root-owned dan terbaca root:
+    // core_path GUI dari mount AppImage (privat user, berubah tiap
+    // run) atau milik user biasa diganti core terpasang sibling
+    // helper; tanpa core terpasang yang layak start ditolak jujur.
+    let (core_path_buf, core_note) = resolve_core_path(
+        Path::new(core_path),
+        &sibling_core_candidates(),
+        core_owner_uid(),
+    )?;
     let config = Path::new(config_path);
     if !config.is_absolute() {
         return Err(format!("config_path harus absolut: {config_path:?}"));
@@ -734,7 +843,8 @@ pub fn validate_start(p: &StartParams, caller_uid: u32) -> Result<ValidatedStart
         ));
     }
     Ok(ValidatedStart {
-        core_path: core.to_path_buf(),
+        core_path: core_path_buf,
+        core_note,
         config_path: config.to_path_buf(),
         transport,
         sni: sni.to_string(),
@@ -2255,17 +2365,21 @@ impl Daemon {
                     );
                 }
                 self.access.lock().unwrap().record_owner(uid);
+                let start_message = match &req.core_note {
+                    Some(note) => format!("{note}; memproses start_tun…"),
+                    None => "memproses start_tun…".to_string(),
+                };
                 {
                     let mut snap = self.shared.lock().unwrap();
                     snap.stage = "start".into();
-                    snap.message = "memproses start_tun…".into();
+                    snap.message = start_message.clone();
                 }
                 let daemon = self.clone();
                 *slot = Some(std::thread::spawn(move || {
                     daemon.run_start_thread(req, uid);
                 }));
                 drop(slot);
-                Response::new(true, &State::Starting, "start", "memproses start_tun…")
+                Response::new(true, &State::Starting, "start", &start_message)
             }
             HelperCommand::StopTun => {
                 if let Err(e) = self.access.lock().unwrap().check_start_stop(uid) {
@@ -2697,6 +2811,49 @@ mod tests {
         assert!(vstart("/tidak/ada/usque", &cfg, 443, "1.2.3.4", &dns, uid).is_err());
         std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(vstart(&c, &cfg, 443, "1.2.3.4", &dns, uid).is_err());
+    }
+
+    #[test]
+    fn resolve_core_falls_back_from_appimage_mount_to_installed() {
+        // Laporan lapangan v0.1.2: core_path mount AppImage tidak
+        // terbaca root; helper memakai core terpasang sibling.
+        let dir = temp_dir("core-fallback");
+        let installed = dir.join("usque-core");
+        std::fs::write(&installed, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mount_core = Path::new("/tmp/.mount_usque-XXXX/usr/lib/usque-gui/usque-core");
+        let (resolved, note) =
+            resolve_core_path(mount_core, std::slice::from_ref(&installed), current_uid()).unwrap();
+        assert_eq!(resolved, installed);
+        let note = note.expect("fallback wajib bercatatan");
+        assert!(note.contains("memakai core terpasang"), "{note}");
+    }
+
+    #[test]
+    fn resolve_core_rejects_user_owned_core() {
+        // Core milik uid lain (bukan owner helper) tidak pernah
+        // di-spawn; tanpa kandidat terpasang yang layak -> Err.
+        let dir = temp_dir("core-owner");
+        let core = dir.join("usque-core");
+        std::fs::write(&core, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrong_owner = current_uid() + 4242;
+        let err = resolve_core_path(&core, &[], wrong_owner).unwrap_err();
+        assert!(err.contains("root-owned"), "{err}");
+        // Owner benar -> diterima tanpa catatan.
+        let (resolved, note) = resolve_core_path(&core, &[], current_uid()).unwrap();
+        assert_eq!(resolved, core);
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn resolve_core_rejects_group_writable_core() {
+        let dir = temp_dir("core-mode");
+        let core = dir.join("usque-core");
+        std::fs::write(&core, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&core, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = resolve_core_path(&core, &[], current_uid()).unwrap_err();
+        assert!(err.contains("group/other"), "{err}");
     }
 
     #[test]

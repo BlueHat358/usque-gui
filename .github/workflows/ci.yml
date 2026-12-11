@@ -159,6 +159,30 @@ jobs:
           done
           echo "desktop + ikon OK"
 
+      - name: Uninstall script covers every installed artifact
+        run: |
+          bash -n scripts/uninstall-helper-dev.sh || { echo "::error::uninstall-helper-dev.sh syntax error"; exit 1; }
+          for path in \
+            /usr/local/bin/usque-core \
+            /usr/local/bin/usque-gui \
+            /usr/local/bin/usque-helper \
+            /usr/lib/usque-gui \
+            usque-helper.service \
+            id.bluehat.usque-gui.helper.policy \
+            49-usque-gui.rules \
+            usque-gui.desktop \
+            usque-gui-zt.desktop \
+            usque-gui.svg \
+            .cache/usque-gui \
+            zt-pending.json \
+            zt-token.txt \
+            gui.lock \
+            mimeapps.list \
+            "verifikasi sisa"; do
+            grep -q -- "$path" scripts/uninstall-helper-dev.sh || { echo "::error::uninstall tidak mencakup: $path"; exit 1; }
+          done
+          echo "uninstall coverage OK"
+
       - name: AUR PKGBUILD — .SRCINFO segar + namcap
         run: |
           useradd -m builder

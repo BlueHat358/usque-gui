@@ -1,6 +1,6 @@
 [package]
 name = "usque-gui"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "GUI Rust (egui/glow) untuk Usque core Diniboy — UI mengikuti alur George"
 license = "MIT"
