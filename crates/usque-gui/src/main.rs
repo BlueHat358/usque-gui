@@ -6,6 +6,7 @@ mod system_proxy;
 mod trace_client;
 mod tray;
 mod x11_hide;
+mod zt_handler;
 
 const HELP: &str = "\
 Usque — GUI WARP via MASQUE
@@ -18,6 +19,10 @@ Pemakaian:
                        (kode 0 = cleanup bersih, 2 = cleanup gagal,
                         1 = helper tidak terjangkau/gagal lain)
   usque-gui --help     bantuan ini
+  usque-gui --zt-callback <url>
+                       handler callback enrollment Zero Trust
+                       (dipanggil browser lewat scheme
+                       com.cloudflare.warp://; bukan untuk manual)
 
 Catatan: --stop/--status hanya untuk TUN helper. Mode Proxy tidak
 punya daemon: proxy berhenti saat proses GUI ditutup. Menutup jendela
@@ -46,8 +51,22 @@ fn native_wayland_override() -> bool {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut zt_initial: Option<(String, String)> = None;
     match args.first().map(String::as_str) {
         None => {}
+        Some("--zt-callback") => {
+            // Handler scheme callback Zero Trust: serahkan token ke
+            // GUI yang menunggu, atau menjadi GUI dengan token terisi.
+            match args.get(1) {
+                Some(url) => match zt_handler::handle_callback(url) {
+                    zt_handler::CallbackOutcome::Handled => std::process::exit(0),
+                    zt_handler::CallbackOutcome::StartGui { host, token } => {
+                        zt_initial = Some((host, token));
+                    }
+                },
+                None => std::process::exit(0),
+            }
+        }
         Some("--status") => {
             let (text, code) = helper_client::cli_status(&helper_client::HelperClient::from_env());
             println!("{text}");
@@ -96,6 +115,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Usque",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::UsqueApp::with_backend(decision)))),
+        Box::new(move |_cc| {
+            Ok(Box::new(app::UsqueApp::with_backend_zt(
+                decision, zt_initial,
+            )))
+        }),
     )
 }

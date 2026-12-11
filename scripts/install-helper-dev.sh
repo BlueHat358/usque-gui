@@ -45,6 +45,8 @@ UNIT_SRC="$REPO_ROOT/packaging/systemd/usque-helper.service"
 POLICY_SRC="$REPO_ROOT/packaging/polkit/id.bluehat.usque-gui.helper.policy"
 RULE_TEMPLATE="$REPO_ROOT/packaging/polkit/49-usque-gui.rules.in"
 RULE_DEST="/etc/polkit-1/rules.d/49-usque-gui.rules"
+ZT_DESKTOP_TEMPLATE="$REPO_ROOT/packaging/desktop/usque-gui-zt.desktop.in"
+ZT_DESKTOP_DEST="/usr/share/applications/usque-gui-zt.desktop"
 SOCKET="/run/usque-gui/helper.sock"
 JOURNAL="/var/lib/usque-gui/journal.json"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -110,6 +112,7 @@ missing=0
 [ -n "$CORE_SRC" ] || { echo "artifact core tidak ditemukan di $ARTIFACT_DIR (cari: usque-core-dev/usque-core/usque)"; missing=1; }
 [ -f "$UNIT_SRC" ] || { echo "file packaging tidak ditemukan: $UNIT_SRC"; missing=1; }
 [ -f "$POLICY_SRC" ] || { echo "file packaging tidak ditemukan: $POLICY_SRC"; missing=1; }
+[ -f "$ZT_DESKTOP_TEMPLATE" ] || { echo "file packaging tidak ditemukan: $ZT_DESKTOP_TEMPLATE"; missing=1; }
 if [ "$PROMPT_POLKIT" != "1" ]; then
   [ -f "$RULE_TEMPLATE" ] || { echo "template rule polkit tidak ditemukan: $RULE_TEMPLATE"; missing=1; }
 fi
@@ -221,6 +224,52 @@ install_symlink usque-core /usr/lib/usque-gui/usque
 install_symlink /usr/lib/usque-gui/usque-gui /usr/local/bin/usque-gui
 install_file "$UNIT_SRC" /usr/lib/systemd/system/usque-helper.service 0644
 install_file "$POLICY_SRC" /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy 0644
+
+# --- handler callback Zero Trust (F25/m8) ---------------------------------
+# File .desktop sistem menangkap scheme com.cloudflare.warp:// agar
+# token enrollment terisi otomatis sesudah login SSO. Default scheme
+# ditetapkan untuk user penginstall saja (best-effort seperti
+# verifikasi polkit); GUI juga bisa mendaftarkan handler per-user
+# sendiri saat Dapatkan token ditekan. Scheme yang sama dipakai
+# klien WARP resmi: handler default hanya berlaku sesi user ini.
+ZT_TMP="$(mktemp)"
+sed "s|@USQUE_GUI_EXE@|/usr/local/bin/usque-gui|g" "$ZT_DESKTOP_TEMPLATE" > "$ZT_TMP"
+if grep -q '@USQUE_GUI_EXE@' "$ZT_TMP"; then
+  echo "STOP: render .desktop callback gagal (placeholder tersisa)."
+  rm -f "$ZT_TMP"
+  exit 1
+fi
+mkdir -p /usr/share/applications
+install_file "$ZT_TMP" "$ZT_DESKTOP_DEST" 0644
+rm -f "$ZT_TMP"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+# User pemilik handler default: RULE_USER (mode F20) atau fallback
+# SUDO_USER/PKEXEC_UID (mode --prompt-polkit). Username divalidasi
+# pola yang sama sebelum dipakai runuser.
+ZT_USER="$RULE_USER"
+if [ -z "$ZT_USER" ]; then
+  ZT_USER="${SUDO_USER:-}"
+fi
+if [ -z "$ZT_USER" ] && [ -n "${PKEXEC_UID:-}" ]; then
+  ZT_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"
+fi
+if ! printf '%s' "$ZT_USER" | grep -Eq '^[a-z_][a-z0-9_-]*$'; then
+  ZT_USER=""
+fi
+if [ -n "$ZT_USER" ] && command -v runuser >/dev/null 2>&1 && command -v xdg-mime >/dev/null 2>&1; then
+  if runuser -u "$ZT_USER" -- xdg-mime default usque-gui-zt.desktop x-scheme-handler/com.cloudflare.warp >/dev/null 2>&1; then
+    echo "handler callback Zero Trust: default untuk user '$ZT_USER'"
+  else
+    echo "PERINGATAN: menetapkan handler callback default untuk '$ZT_USER' gagal dari konteks runuser."
+    echo "GUI akan mencoba mendaftarkan handler per-user saat Dapatkan token ditekan;"
+    echo "bila tetap gagal, cara manual (perintah console) tetap tersedia di panduan GUI."
+  fi
+else
+  echo "PERINGATAN: user/runuser/xdg-mime tidak tersedia; handler callback default dilewati."
+  echo "GUI akan mencoba mendaftarkan handler per-user saat Dapatkan token ditekan."
+fi
 
 # --- rule polkit tanpa-prompt (F20) --------------------------------------
 if [ "$PROMPT_POLKIT" = "1" ]; then

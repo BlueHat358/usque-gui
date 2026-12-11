@@ -36,6 +36,25 @@ pub fn system_proxy_backup_path() -> PathBuf {
     config_dir().join("system-proxy-backup.json")
 }
 
+/// State sesi enrollment Zero Trust yang menunggu callback (F25/m8):
+/// ditulis GUI saat Dapatkan token ditekan, dibaca handler
+/// `--zt-callback`. Isi {team, dibuat_pada}, mode 0600.
+pub fn zt_pending_path() -> PathBuf {
+    config_dir().join("zt-pending.json")
+}
+
+/// Handoff token callback: ditulis handler (atomik tmp+rename, 0600),
+/// dibaca+hapus GUI yang menunggu.
+pub fn zt_token_path() -> PathBuf {
+    config_dir().join("zt-token.txt")
+}
+
+/// Lock GUI berjalan (PID): membedakan handler yang harus handoff
+/// token vs handler yang harus membuka GUI baru.
+pub fn gui_lock_path() -> PathBuf {
+    config_dir().join("gui.lock")
+}
+
 /// Binary core: env USQUE_CORE, lalu sibling di samping executable GUI
 /// (`usque`, `usque-core`, `usque-core-dev` untuk artifact dev), lalu
 /// lokasi install baku `/usr/lib/usque-gui/usque`, terakhir `usque`

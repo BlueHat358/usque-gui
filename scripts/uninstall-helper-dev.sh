@@ -25,6 +25,7 @@ JOURNAL="/var/lib/usque-gui/journal.json"
 UNIT="/usr/lib/systemd/system/usque-helper.service"
 POLICY="/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy"
 RULE="/etc/polkit-1/rules.d/49-usque-gui.rules"
+ZT_DESKTOP="/usr/share/applications/usque-gui-zt.desktop"
 LIBDIR="/usr/lib/usque-gui"
 GUI_LINK="/usr/local/bin/usque-gui"
 
@@ -39,7 +40,8 @@ cat <<'PENJELASAN'
 
 FUNGSI
   Menghentikan+menonaktifkan usque-helper, menghapus unit systemd, policy
-  polkit, rule polkit tanpa-prompt (F20), /usr/lib/usque-gui, dan symlink
+  polkit, rule polkit tanpa-prompt (F20), handler callback Zero Trust
+  sistem, /usr/lib/usque-gui, dan symlink
   /usr/local/bin/usque-gui, lalu systemctl daemon-reload. Sesudah uninstall,
   otorisasi TUN tanpa password ikut hilang (privilege sekali-pasang dicabut).
 
@@ -118,6 +120,12 @@ systemctl disable usque-helper 2>/dev/null || echo "(disable dilewati)"
 echo "-- hapus file --"
 rm -f "$UNIT" && echo "hapus: $UNIT"
 rm -f "$POLICY" && echo "hapus: $POLICY"
+# Handler callback Zero Trust (F25/m8): file sistem dicabut; handler
+# per-user (~/.local/share/applications) milik user tidak disentuh.
+rm -f "$ZT_DESKTOP" && echo "hapus: $ZT_DESKTOP"
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
 # Rule tanpa-prompt + backup-nya: polkit hanya membaca *.rules, jadi
 # .bak-<timestamp> memang tidak aktif, tetapi uninstall bersih menghapus
 # keduanya agar privilege tanpa password tidak tertinggal dalam bentuk

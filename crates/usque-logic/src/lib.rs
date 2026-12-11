@@ -16,6 +16,7 @@ pub mod traffic;
 pub mod tray;
 pub mod uninstall;
 pub mod wizard;
+pub mod zt_callback;
 
 pub use diagnosis::{pick_winner, plan_attempts, Attempt};
 pub use license::{
@@ -43,3 +44,8 @@ pub use traffic::{
     format_bytes, format_rate, rate_between, session_total, RateHistory, TrafficRate, TrafficSample,
 };
 pub use uninstall::{plan_uninstall, uninstall_confirmation_text, UninstallFacts, UninstallStep};
+pub use zt_callback::{
+    desktop_entry_points_to, parse_callback, render_desktop_entry, validate_callback, ZtCallback,
+    ZtCallbackError, ZtEnrollmentSession, ZtPending, MAX_CALLBACK_LEN, ZT_CALLBACK_SCHEME,
+    ZT_DESKTOP_ID, ZT_SCHEME_MIME, ZT_SESSION_TTL_SECS,
+};

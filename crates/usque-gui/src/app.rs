@@ -7,6 +7,7 @@ use crate::trace_client::{
     trace_via_socks_once,
 };
 use crate::tray::{spawn_tray, TrayCmd, TrayHandle};
+use crate::zt_handler;
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -35,21 +36,23 @@ use usque_logic::{
     validate_jwt, zero_trust_failure_advice, Account, AccountKind, Event, LicenseNotice, LogEntry,
     LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory, Settings,
     StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep,
-    WarpStatus, Winner, ZERO_TRUST_CONSOLE_COMMAND,
+    WarpStatus, Winner, ZtEnrollmentSession, ZERO_TRUST_CONSOLE_COMMAND,
 };
 
 /// Panduan mendapatkan team token Zero Trust: field nama tim,
-/// tombol "Dapatkan token" membuka halaman enrollment, dan 3
-/// langkah ringkas mengambil token. Dipakai form Tambah Akun dan
-/// langkah Identitas wizard. Nama tim hanya untuk tombol buka;
-/// register cukup JWT valid. Mengembalikan true bila tombol
-/// "Dapatkan token" ditekan pada frame ini (pemanggil mengarahkan
-/// fokus ke field JWT + menampilkan pengingat token singkat).
+/// tombol "Dapatkan token" membuka halaman enrollment, lalu token
+/// ditangkap otomatis lewat callback scheme sesudah login SSO
+/// (F25/m8); perintah console tetap tersedia sebagai fallback.
+/// Dipakai form Tambah Akun dan langkah Identitas wizard. Nama tim
+/// hanya untuk tombol buka + sesi callback; register cukup JWT
+/// valid. Mengembalikan host tim bila tombol "Dapatkan token"
+/// ditekan pada frame ini (pemanggil memulai sesi callback +
+/// mengarahkan fokus ke field JWT).
 fn zero_trust_guide_ui(
     ui: &mut egui::Ui,
     team_name: &mut String,
     open_fallback: &mut Option<String>,
-) -> bool {
+) -> Option<String> {
     ui.horizontal(|ui| {
         ui.label("Nama tim:");
         ui.add(
@@ -66,12 +69,12 @@ fn zero_trust_guide_ui(
         );
     }
     let url = host.as_deref().map(enrollment_url);
-    let mut opened = false;
+    let mut opened_host = None;
     ui.horizontal(|ui| {
         let open = ui.add_enabled(url.is_some(), egui::Button::new("Dapatkan token"));
         if open.clicked() {
-            if let Some(url) = &url {
-                opened = true;
+            if let (Some(url), Some(host)) = (&url, &host) {
+                opened_host = Some(host.clone());
                 match std::process::Command::new("xdg-open").arg(url).spawn() {
                     Ok(_) => *open_fallback = None,
                     Err(_) => *open_fallback = Some(url.clone()),
@@ -95,7 +98,8 @@ fn zero_trust_guide_ui(
         });
     }
     ui.label("1. Isi nama tim, klik Dapatkan token, lalu login SSO.");
-    ui.label("2. Di halaman sukses, jalankan perintah ini di console browser (F12 → Console):");
+    ui.label("2. Sesudah login, browser akan menawarkan membuka Usque GUI — setujui, token terisi otomatis di bawah.");
+    ui.label("Bila tawaran itu tidak muncul, cara manual: jalankan perintah ini di console browser (F12 → Console) pada halaman sukses:");
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(ZERO_TRUST_CONSOLE_COMMAND).monospace());
@@ -104,9 +108,10 @@ fn zero_trust_guide_ui(
             }
         });
     });
-    ui.label("3. Tempel hasilnya (team token) ke field JWT di bawah dan segera Register.");
+    ui.label("3. Token terisi otomatis (atau tempel hasil perintah manual), lalu segera Register.");
     ui.label("Token hanya dipakai sekali untuk register dan tidak disimpan. Token bersifat rahasia sesaat — jangan dibagikan ke siapa pun.");
-    opened
+    ui.label("Catatan: callback memakai scheme yang sama dengan klien WARP resmi; Usque GUI menjadi handler-nya hanya untuk sesi user ini.");
+    opened_host
 }
 
 fn backend_labels(backends: &[ProxyBackend]) -> String {
@@ -179,6 +184,20 @@ pub struct UsqueApp {
     /// Register yang sedang berjalan memakai metode Zero Trust
     /// (untuk saran ambil token baru bila gagal).
     register_zt: bool,
+    /// Sesi callback Zero Trust (F25/m8): tim yang ditunggu callback
+    /// scheme sesudah Dapatkan token ditekan.
+    zt_session: ZtEnrollmentSession,
+    /// Form mana yang memulai sesi callback (token diisi ke sana).
+    zt_context: ZtContext,
+    /// Channel watcher file handoff token (hanya selama sesi menunggu).
+    zt_watch_rx: Option<Receiver<ZtWatchMsg>>,
+    zt_watch_stop: Option<Arc<AtomicBool>>,
+    /// Channel log registrasi handler scheme (thread latar).
+    zt_handler_rx: Option<Receiver<String>>,
+    /// Token tiba dari callback: arahkan fokus ke tombol Register.
+    zt_focus_register: bool,
+    /// JWT saat ini berasal dari callback otomatis (label hijau).
+    zt_from_callback: bool,
     /// Nama akun pertama di wizard.
     wizard_account_name: String,
     screen: Screen,
@@ -267,6 +286,19 @@ pub struct UsqueApp {
 enum WizardInstallMsg {
     Log(String),
     Done(Result<(), String>),
+}
+
+/// Form pemilik sesi callback Zero Trust.
+#[derive(PartialEq, Clone, Copy)]
+enum ZtContext {
+    Wizard,
+    Accounts,
+}
+
+/// Pesan watcher handoff token callback ke GUI.
+enum ZtWatchMsg {
+    Token(String),
+    Expired,
 }
 
 enum DiagMsg {
@@ -401,6 +433,13 @@ impl UsqueApp {
             zt_focus_jwt: false,
             zt_token_pending: false,
             register_zt: false,
+            zt_session: ZtEnrollmentSession::new(),
+            zt_context: ZtContext::Accounts,
+            zt_watch_rx: None,
+            zt_watch_stop: None,
+            zt_handler_rx: None,
+            zt_focus_register: false,
+            zt_from_callback: false,
             wizard_account_name: "Akun utama".to_string(),
             store,
             settings,
@@ -488,9 +527,36 @@ impl UsqueApp {
 impl UsqueApp {
     /// GUI dengan backend jendela hasil pemilihan di main() sebelum
     /// run_native; keputusan + konsekuensinya dicatat di log startup.
-    pub fn with_backend(decision: BackendDecision) -> Self {
+    /// GUI yang dibuka handler callback saat GUI belum berjalan:
+    /// token Zero Trust terisi di form yang relevan (wizard bila
+    /// aktif, selain itu layar Akun & Profil).
+    pub fn with_backend_zt(
+        decision: BackendDecision,
+        zt_callback: Option<(String, String)>,
+    ) -> Self {
         let mut app = Self::new_with_backend(decision.backend);
         app.push_log_debug(backend_log_id(&decision).into());
+        zt_handler::write_gui_lock();
+        if let Some((host, token)) = zt_callback {
+            let len = token.chars().count();
+            if app.wizard_active {
+                app.identity_method = IdentityMethod::ZeroTrust;
+                app.wizard_team_domain = host;
+                app.wizard_jwt_text = token;
+                app.zt_context = ZtContext::Wizard;
+            } else {
+                app.screen = Screen::Accounts;
+                app.new_account_method = IdentityMethod::ZeroTrust;
+                app.new_account_team_domain = host;
+                app.new_account_jwt = token;
+                app.zt_context = ZtContext::Accounts;
+            }
+            app.zt_from_callback = true;
+            app.zt_focus_register = true;
+            app.notice = Some("Token diterima dari callback — klik Register".into());
+            app.push_log(format!("token callback diterima ({len} karakter)"));
+            zt_handler::clear_zt_files();
+        }
         app
     }
 }
@@ -574,6 +640,127 @@ impl UsqueApp {
     /// pertama; spawn hanya terjadi sesudahnya).
     fn wake_ctx(&self) -> Option<egui::Context> {
         self.egui_ctx.clone()
+    }
+
+    /// Mulai sesi callback Zero Trust (F25/m8): catat tim yang
+    /// ditunggu di zt-pending.json, daftarkan handler scheme
+    /// (best-effort, thread latar), dan jalankan watcher handoff
+    /// token. Dipanggil saat tombol Dapatkan token ditekan.
+    fn begin_zt_session(&mut self, host: &str, context: ZtContext) {
+        self.cancel_zt_session();
+        self.zt_session.begin(host);
+        self.zt_context = context;
+        self.zt_from_callback = false;
+        match zt_handler::write_pending(host) {
+            Ok(()) => self.push_log_debug(format!(
+                "sesi callback Zero Trust menunggu tim {host} (maks 10 menit)"
+            )),
+            Err(e) => self.push_log_warn(format!(
+                "gagal menulis state sesi callback ({e}); token otomatis tidak tersedia, pakai cara manual"
+            )),
+        }
+        // Registrasi handler scheme di thread latar (xdg-mime cepat,
+        // tetapi tidak boleh menahan frame).
+        let (htx, hrx) = std::sync::mpsc::channel::<String>();
+        let htx = WakeTx::new(htx, self.wake_ctx());
+        std::thread::spawn(move || {
+            for line in zt_handler::ensure_scheme_handler() {
+                htx.send(line);
+            }
+        });
+        self.zt_handler_rx = Some(hrx);
+        // Watcher handoff: polling file token tiap 300 ms hanya
+        // selama sesi menunggu (maks TTL sesi).
+        let (tx, rx) = std::sync::mpsc::channel::<ZtWatchMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        std::thread::spawn(move || zt_watch_worker(tx, stop_thread));
+        self.zt_watch_rx = Some(rx);
+        self.zt_watch_stop = Some(stop);
+    }
+
+    /// Batalkan sesi callback: hentikan watcher + bersihkan file
+    /// state/token.
+    fn cancel_zt_session(&mut self) {
+        if let Some(stop) = self.zt_watch_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.zt_watch_rx = None;
+        self.zt_session.cancel();
+        zt_handler::clear_zt_files();
+    }
+
+    /// Token callback tiba: isi field JWT form pemilik sesi,
+    /// tampilkan jendela, fokuskan Register. Token tidak pernah
+    /// masuk log (hanya panjangnya).
+    fn apply_zt_token(&mut self, ctx: &egui::Context, token: String) {
+        let len = token.chars().count();
+        match self.zt_context {
+            ZtContext::Wizard => {
+                self.wizard_jwt_text = token;
+                if let Some(host) = self.zt_session.expected_host() {
+                    self.wizard_team_domain = host.to_string();
+                }
+            }
+            ZtContext::Accounts => {
+                self.new_account_jwt = token;
+                self.new_account_method = IdentityMethod::ZeroTrust;
+                if let Some(host) = self.zt_session.expected_host() {
+                    self.new_account_team_domain = host.to_string();
+                }
+                self.screen = Screen::Accounts;
+            }
+        }
+        self.zt_session.cancel();
+        self.zt_token_pending = false;
+        self.zt_from_callback = true;
+        self.zt_focus_register = true;
+        self.notice = Some("Token diterima otomatis — klik Register".into());
+        self.push_log(format!("token callback diterima ({len} karakter)"));
+        self.show_window(ctx);
+    }
+
+    /// Polling channel sesi callback (watcher token + log handler).
+    fn poll_zt(&mut self, ctx: &egui::Context) {
+        let mut handler_logs = Vec::new();
+        if let Some(rx) = &self.zt_handler_rx {
+            while let Ok(line) = rx.try_recv() {
+                handler_logs.push(line);
+            }
+        }
+        for line in handler_logs {
+            self.push_log_debug(line);
+        }
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.zt_watch_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        for msg in msgs {
+            match msg {
+                ZtWatchMsg::Token(token) => {
+                    if let Some(stop) = self.zt_watch_stop.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    self.zt_watch_rx = None;
+                    zt_handler::clear_zt_files();
+                    self.apply_zt_token(ctx, token);
+                }
+                ZtWatchMsg::Expired => {
+                    self.zt_watch_rx = None;
+                    self.zt_watch_stop = None;
+                    self.zt_session.cancel();
+                    self.zt_token_pending = false;
+                    zt_handler::clear_zt_files();
+                    self.push_log(
+                        "sesi callback Zero Trust kedaluwarsa (10 menit); klik Dapatkan token lagi bila masih perlu"
+                            .into(),
+                    );
+                }
+            }
+        }
     }
 
     /// Catat durasi dari klik Stop & Keluar sampai perintah Close
@@ -824,6 +1011,8 @@ impl UsqueApp {
         self.persist_store();
         self.register_zt = method == IdentityMethod::ZeroTrust;
         self.zt_token_pending = false;
+        self.zt_from_callback = false;
+        self.cancel_zt_session();
         self.account_busy = Some(account_id.to_string());
         self.register_account_id = Some(account_id.to_string());
         self.apply(Event::StartRegister);
@@ -2289,6 +2478,33 @@ fn wait_or_stop(stop: &AtomicBool, dur: Duration) -> bool {
 /// Worker sinkronisasi startup: satu kali status ke helper.
 /// Connected → adopsi + polling; InProgress → tunggu connected;
 /// CleanupFailed → laporkan; selain itu sesi dibersihkan diam-diam.
+/// Watcher handoff token callback (F25/m8): polling zt-token.txt
+/// tiap 300 ms hanya selama sesi menunggu; token valid bentuknya
+/// diteruskan ke GUI dan file dihapus. Lewat TTL sesi -> Expired.
+fn zt_watch_worker(tx: WakeTx<ZtWatchMsg>, stop: Arc<AtomicBool>) {
+    let started = Instant::now();
+    let ttl = Duration::from_secs(usque_logic::ZT_SESSION_TTL_SECS);
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if started.elapsed() > ttl {
+            tx.send(ZtWatchMsg::Expired);
+            return;
+        }
+        if let Ok(text) = std::fs::read_to_string(paths::zt_token_path()) {
+            let token = text.trim().to_string();
+            let _ = std::fs::remove_file(paths::zt_token_path());
+            if validate_jwt(&token).is_ok() {
+                tx.send(ZtWatchMsg::Token(token));
+                return;
+            }
+            // Isi file bukan JWT valid: buang diam-diam, lanjut menunggu.
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 fn tun_startup_sync_worker(tx: WakeTx<TunMsg>, stop: Arc<AtomicBool>) {
     let client = HelperClient::from_env();
     match client.status() {
@@ -2701,6 +2917,13 @@ fn set_dir_permissions(dir: &std::path::Path) {
 fn set_dir_permissions(_dir: &std::path::Path) {}
 
 impl eframe::App for UsqueApp {
+    /// Keluar proses: sesi callback + file token/state dibersihkan,
+    /// lock GUI dilepas (handler berikutnya membuka GUI baru).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel_zt_session();
+        zt_handler::remove_gui_lock();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.egui_ctx.is_none() {
             self.egui_ctx = Some(ctx.clone());
@@ -2723,6 +2946,7 @@ impl eframe::App for UsqueApp {
             }
         }
         self.poll_channels(ctx);
+        self.poll_zt(ctx);
         self.poll_traffic();
         self.handle_tray(ctx);
         // Tick berkala hanya saat jendela terlihat dan ada pekerjaan
@@ -3078,10 +3302,14 @@ impl UsqueApp {
             }
             IdentityMethod::ZeroTrust => {
                 ui.label("Register perangkat ke tim Zero Trust dengan team token (JWT) dari admin tim kamu. Token hanya dipakai sekali, tidak disimpan.");
-                if zero_trust_guide_ui(ui, &mut self.wizard_team_domain, &mut self.zt_open_fallback)
-                {
+                if let Some(host) = zero_trust_guide_ui(
+                    ui,
+                    &mut self.wizard_team_domain,
+                    &mut self.zt_open_fallback,
+                ) {
                     self.zt_focus_jwt = true;
                     self.zt_token_pending = true;
+                    self.begin_zt_session(&host, ZtContext::Wizard);
                 }
                 ui.horizontal(|ui| {
                     ui.label("Team token (JWT):");
@@ -3101,12 +3329,23 @@ impl UsqueApp {
                         "Token berumur singkat — segera tempel dan tekan Register.",
                     );
                 }
+                if self.zt_from_callback {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(60, 160, 80),
+                        "Token diterima dari callback — klik Register.",
+                    );
+                }
             }
         }
         ui.add_space(8.0);
         match self.identity_phase {
             IdentityPhase::Idle => {
-                if ui.button("Register sekarang").clicked() {
+                let resp = ui.button("Register sekarang");
+                if self.zt_focus_register {
+                    resp.request_focus();
+                    self.zt_focus_register = false;
+                }
+                if resp.clicked() {
                     self.wizard_start_identity();
                 }
             }
@@ -3758,13 +3997,14 @@ impl UsqueApp {
                 });
             }
             IdentityMethod::ZeroTrust => {
-                if zero_trust_guide_ui(
+                if let Some(host) = zero_trust_guide_ui(
                     ui,
                     &mut self.new_account_team_domain,
                     &mut self.zt_open_fallback,
                 ) {
                     self.zt_focus_jwt = true;
                     self.zt_token_pending = true;
+                    self.begin_zt_session(&host, ZtContext::Accounts);
                 }
                 ui.horizontal(|ui| {
                     ui.label("Team token (JWT):");
@@ -3784,13 +4024,26 @@ impl UsqueApp {
                         "Token berumur singkat — segera tempel dan tekan Register.",
                     );
                 }
+                if self.zt_from_callback {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(60, 160, 80),
+                        "Token diterima dari callback — klik Register.",
+                    );
+                }
             }
         }
         let busy = self.account_busy.is_some();
         if busy {
             ui.label("Register berjalan…");
-        } else if ui.button("Tambah & register akun").clicked() {
-            self.submit_new_account();
+        } else {
+            let resp = ui.button("Tambah & register akun");
+            if self.zt_focus_register {
+                resp.request_focus();
+                self.zt_focus_register = false;
+            }
+            if resp.clicked() {
+                self.submit_new_account();
+            }
         }
         ui.add_space(6.0);
         ui.label("Atau impor config.json WARP yang sudah ada:");
@@ -4702,10 +4955,13 @@ mod tray_window_tests {
     #[test]
     fn hide_x11_logs_unmap_and_backend_startup_log() {
         let ctx = egui::Context::default();
-        let mut app = UsqueApp::with_backend(BackendDecision {
-            backend: WindowBackend::X11,
-            force_x11_env: true,
-        });
+        let mut app = UsqueApp::with_backend_zt(
+            BackendDecision {
+                backend: WindowBackend::X11,
+                force_x11_env: true,
+            },
+            None,
+        );
         assert!(app.log.iter().any(|l| l.text.contains("backend XWayland")));
         app.hide_window(&ctx);
         assert!(app.window_hidden);

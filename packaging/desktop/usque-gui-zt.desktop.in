@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Usque Zero Trust Callback
+Comment=Menangkap token enrollment Zero Trust untuk Usque GUI
+Exec=@USQUE_GUI_EXE@ --zt-callback %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/com.cloudflare.warp;

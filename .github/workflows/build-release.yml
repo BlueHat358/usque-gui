@@ -66,11 +66,12 @@ jobs:
       - name: Package release zip (siap unduh + install sekali)
         run: |
           PKG="usque-gui-${GITHUB_REF_NAME}-linux-amd64"
-          mkdir -p "pkg/$PKG/scripts" "pkg/$PKG/packaging/systemd" "pkg/$PKG/packaging/polkit" "pkg/$PKG/dist"
+          mkdir -p "pkg/$PKG/scripts" "pkg/$PKG/packaging/systemd" "pkg/$PKG/packaging/polkit" "pkg/$PKG/packaging/desktop" "pkg/$PKG/dist"
           cp dist/usque-gui dist/usque-helper dist/usque-core dist/size-report.txt dist/SHA256SUMS "pkg/$PKG/dist/"
           cp scripts/install-helper-dev.sh scripts/uninstall-helper-dev.sh "pkg/$PKG/scripts/"
           cp packaging/systemd/usque-helper.service "pkg/$PKG/packaging/systemd/"
           cp packaging/polkit/id.bluehat.usque-gui.helper.policy packaging/polkit/49-usque-gui.rules.in "pkg/$PKG/packaging/polkit/"
+          cp packaging/desktop/usque-gui-zt.desktop.in "pkg/$PKG/packaging/desktop/"
           cat > "pkg/$PKG/BACA-DULU.txt" <<EOF
           Usque GUI ${GITHUB_REF_NAME} — cara pakai
 
