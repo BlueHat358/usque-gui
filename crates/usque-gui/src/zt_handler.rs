@@ -191,6 +191,11 @@ pub fn ensure_scheme_handler() -> Vec<String> {
             return logs;
         }
     };
+    // Di dalam AppImage current_exe adalah path mount sementara
+    // (/tmp/.mount*) yang hilang saat AppImage ditutup; Exec handler
+    // harus menunjuk file .AppImage itu sendiri (env APPIMAGE).
+    let appimage_env = std::env::var("APPIMAGE").ok();
+    let exe = usque_logic::handler_exec_path(appimage_env.as_deref(), &exe);
     let exe_str = exe.to_string_lossy().into_owned();
     let Some(apps) = applications_dir() else {
         logs.push("handler callback: folder applications tidak diketahui".into());

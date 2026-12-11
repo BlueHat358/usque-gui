@@ -5,6 +5,22 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-11
+
+### Fixed
+
+- TUN can now be installed from the AppImage alone: the AppImage
+  bundles the helper install/uninstall scripts and packaging
+  files, and the GUI discovers them in the AppImage layout
+  (`usr/share/usque-gui/scripts`, artifacts in
+  `usr/lib/usque-gui`). Previously TUN from the AppImage only
+  worked when the helper had already been installed from the zip
+  or AUR package.
+- The Zero Trust callback handler registered from an AppImage now
+  points at the `.AppImage` file itself instead of the temporary
+  mount path, so token capture keeps working after the AppImage
+  is closed and reopened.
+
 ## [0.1.0] - 2026-12-11
 
 First public release. Everything below was verified on a real

@@ -1277,35 +1277,25 @@ impl UsqueApp {
         self.wizard_finish();
     }
 
-    /// Cari skrip install + folder dist untuk tombol install wizard.
-    /// Kandidat skrip: <exe>/../scripts, <exe>/scripts, ./scripts.
-    /// Dist: folder exe bila berisi helper+core, else ./dist,
-    /// else <exe>/../dist.
+    /// Cari skrip install + folder artifact untuk tombol install
+    /// wizard. Discovery murni di usque_logic::install_paths
+    /// melayani layout zip (dist + ../scripts), AppImage
+    /// (usr/bin + ../lib/usque-gui + ../share/usque-gui/scripts),
+    /// dan instalasi sistem (/usr).
     fn wizard_install_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|p| p.to_path_buf()));
-        let mut script_candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(dir) = &exe_dir {
-            script_candidates.push(dir.join("../scripts/install-helper-dev.sh"));
-            script_candidates.push(dir.join("scripts/install-helper-dev.sh"));
-        }
-        script_candidates.push(std::path::PathBuf::from("scripts/install-helper-dev.sh"));
-        let script = script_candidates.into_iter().find(|p| p.exists())?;
-
-        let has_binaries = |dir: &std::path::Path| {
-            dir.join("usque-helper").exists()
-                && (dir.join("usque-core").exists()
-                    || dir.join("usque-core-dev").exists()
-                    || dir.join("usque").exists())
-        };
-        let mut dist_candidates: Vec<std::path::PathBuf> = Vec::new();
-        if let Some(dir) = &exe_dir {
-            dist_candidates.push(dir.clone());
-            dist_candidates.push(dir.join("../dist"));
-        }
-        dist_candidates.push(std::path::PathBuf::from("dist"));
-        let dist = dist_candidates.into_iter().find(|p| has_binaries(p))?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let exists = |p: &std::path::Path| p.exists();
+        let script = usque_logic::pick_existing(
+            usque_logic::script_candidates(exe_dir.as_deref(), &cwd, "install-helper-dev.sh"),
+            &exists,
+        )?;
+        let dist = usque_logic::pick_artifact_dir(
+            usque_logic::artifact_candidates(exe_dir.as_deref(), &cwd),
+            &exists,
+        )?;
         Some((script, dist))
     }
 
@@ -2362,17 +2352,17 @@ impl UsqueApp {
         }
     }
 
-    /// Cari skrip uninstall di paket (pola sama dengan install wizard).
+    /// Cari skrip uninstall di paket (discovery sama dengan install:
+    /// zip, AppImage, dan instalasi sistem).
     fn uninstall_script_path() -> Option<std::path::PathBuf> {
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join("../scripts/uninstall-helper-dev.sh"));
-                candidates.push(dir.join("scripts/uninstall-helper-dev.sh"));
-            }
-        }
-        candidates.push(std::path::PathBuf::from("scripts/uninstall-helper-dev.sh"));
-        candidates.into_iter().find(|p| p.exists())
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|p| p.to_path_buf()));
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        usque_logic::pick_existing(
+            usque_logic::script_candidates(exe_dir.as_deref(), &cwd, "uninstall-helper-dev.sh"),
+            &|p: &std::path::Path| p.exists(),
+        )
     }
 
     fn poll_channels(&mut self, ctx: &egui::Context) {

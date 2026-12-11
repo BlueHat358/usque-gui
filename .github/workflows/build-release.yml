@@ -103,16 +103,41 @@ jobs:
           (cd pkg && zip -r "../$PKG.zip" "$PKG")
           sha256sum "$PKG.zip" | tee "$PKG.zip.sha256"
 
-      - name: AppImage (opsional, tidak memblokir rilis)
-        continue-on-error: true
+      - name: AppImage (wajib; TUN bisa diinstall dari AppImage)
         run: |
           set -x
           curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           ./appimagetool --appimage-extract >/dev/null
           mkdir -p AppDir/usr/bin AppDir/usr/lib/usque-gui AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          mkdir -p AppDir/usr/share/usque-gui/scripts AppDir/usr/share/usque-gui/packaging/systemd AppDir/usr/share/usque-gui/packaging/polkit AppDir/usr/share/usque-gui/packaging/desktop AppDir/usr/share/usque-gui/packaging/icons
           cp dist/usque-gui AppDir/usr/bin/
           cp dist/usque-helper dist/usque-core AppDir/usr/lib/usque-gui/
+          # Skrip + packaging ikut AppImage agar TUN bisa diinstall
+          # dari AppImage saja (wizard menemukan
+          # ../share/usque-gui/scripts relatif usr/bin; skrip
+          # menurunkan root paket dari foldernya sendiri).
+          cp scripts/install-helper-dev.sh scripts/uninstall-helper-dev.sh AppDir/usr/share/usque-gui/scripts/
+          cp packaging/systemd/usque-helper.service AppDir/usr/share/usque-gui/packaging/systemd/
+          cp packaging/polkit/id.bluehat.usque-gui.helper.policy packaging/polkit/49-usque-gui.rules.in AppDir/usr/share/usque-gui/packaging/polkit/
+          cp packaging/desktop/usque-gui-zt.desktop.in packaging/desktop/usque-gui.desktop AppDir/usr/share/usque-gui/packaging/desktop/
+          cp packaging/icons/usque-gui.svg packaging/icons/usque-gui-*.png AppDir/usr/share/usque-gui/packaging/icons/
+          cat > AppDir/usr/share/usque-gui/BACA-DULU.txt <<EOF
+          Usque GUI ${GITHUB_REF_NAME} (AppImage) — cara pakai
+
+          Jalankan file .AppImage ini; wizard memandu register WARP,
+          pilihan mode, pengaturan, dan tes koneksi.
+
+          MODE PROXY: langsung jalan tanpa install.
+          MODE TUN/VPN: pilih TUN di wizard lalu tekan
+          "Berikan izin & lanjut" — helper terpasang sekali dari
+          AppImage ini (password sekali), sesudah itu connect/stop
+          TUN tanpa prompt. Helper yang terpasang adalah daemon
+          sistem, jadi TUN tetap bekerja sesudah AppImage ditutup
+          dan dibuka lagi.
+
+          Uninstall bersih: dari GUI Pengaturan > Uninstall Usque.
+          EOF
           cp packaging/desktop/usque-gui.desktop AppDir/usque-gui.desktop
           cp packaging/desktop/usque-gui.desktop AppDir/usr/share/applications/
           cp packaging/icons/usque-gui.svg AppDir/usque-gui.svg

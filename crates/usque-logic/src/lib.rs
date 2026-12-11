@@ -4,6 +4,7 @@
 pub mod connect_error;
 pub mod core_args;
 pub mod diagnosis;
+pub mod install_paths;
 pub mod license;
 pub mod log;
 pub mod profiles;
@@ -25,6 +26,10 @@ pub use connect_error::{
     should_zt_next_attempt, zt_attempts_failure_message, ConnectErrorKind,
 };
 pub use diagnosis::{pick_winner, plan_attempts, plan_attempts_for, Attempt};
+pub use install_paths::{
+    artifact_candidates, handler_exec_path, has_helper_binaries, pick_artifact_dir, pick_existing,
+    script_candidates,
+};
 pub use license::{
     classify_license_failure, license_failure_key, license_notice, LicenseFailureKind,
     LicenseNotice,

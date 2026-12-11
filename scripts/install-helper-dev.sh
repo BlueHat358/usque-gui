@@ -104,6 +104,10 @@ fi
 
 # --- cari artifact -------------------------------------------------------
 GUI_SRC="$ARTIFACT_DIR/usque-gui"
+# Layout AppImage/sistem: artifact di usr/lib/usque-gui, GUI di usr/bin.
+if [ ! -f "$GUI_SRC" ] && [ -f "$ARTIFACT_DIR/../../bin/usque-gui" ]; then
+  GUI_SRC="$ARTIFACT_DIR/../../bin/usque-gui"
+fi
 HELPER_SRC="$ARTIFACT_DIR/usque-helper"
 CORE_SRC=""
 for cand in usque-core-dev usque-core usque; do
