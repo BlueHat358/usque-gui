@@ -3,16 +3,25 @@
 
 pub mod core_args;
 pub mod diagnosis;
+pub mod license;
+pub mod log;
 pub mod redact;
 pub mod settings;
 pub mod state;
 pub mod status;
 pub mod system_proxy;
 pub mod trace;
+pub mod traffic;
 pub mod tray;
+pub mod uninstall;
 pub mod wizard;
 
 pub use diagnosis::{pick_winner, plan_attempts, Attempt};
+pub use license::{
+    classify_license_failure, license_failure_key, license_notice, LicenseFailureKind,
+    LicenseNotice,
+};
+pub use log::{render_filtered, LogEntry, LogFilter, LogLevel};
 pub use redact::redact_secrets;
 pub use settings::{ProxyType, Settings, Transport, Winner};
 pub use state::{transition, Event, Mode, Stage, State};
@@ -24,3 +33,7 @@ pub use system_proxy::{
     SystemProxySnapshot, SOCKS_HOST,
 };
 pub use trace::{parse_trace, TraceInfo, WarpStatus};
+pub use traffic::{
+    format_bytes, format_rate, rate_between, session_total, RateHistory, TrafficRate, TrafficSample,
+};
+pub use uninstall::{plan_uninstall, uninstall_confirmation_text, UninstallFacts, UninstallStep};

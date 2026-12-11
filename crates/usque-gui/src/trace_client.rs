@@ -3,6 +3,7 @@
 //! Untuk mode TUN route default sudah lewat tunnel, jadi request
 //! langsung (tanpa SOCKS) yang mengukur egress WARP.
 
+use crate::core_proc::WakeTx;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use usque_logic::{parse_trace, ProxyType, TraceInfo};
@@ -53,8 +54,10 @@ pub fn trace_via_socks_once(port: u16, timeout: Duration) -> Result<TraceInfo, S
 pub fn fetch_trace_via_proxy_retry(
     proxy_type: ProxyType,
     port: u16,
+    ctx: Option<eframe::egui::Context>,
 ) -> Receiver<Result<TraceInfo, String>> {
     let (tx, rx) = mpsc::channel();
+    let tx = WakeTx::new(tx, ctx);
     std::thread::spawn(move || {
         let mut last_err = String::from("cek trace belum dicoba");
         for attempt in 0..8 {
@@ -63,7 +66,7 @@ pub fn fetch_trace_via_proxy_retry(
             }
             match trace_via_proxy_once(proxy_type, port, Duration::from_secs(12)) {
                 Ok(info) if info.warp.is_warp() => {
-                    let _ = tx.send(Ok(info));
+                    tx.send(Ok(info));
                     return;
                 }
                 Ok(info) => {
@@ -75,7 +78,7 @@ pub fn fetch_trace_via_proxy_retry(
                 Err(e) => last_err = e,
             }
         }
-        let _ = tx.send(Err(last_err));
+        tx.send(Err(last_err));
     });
     rx
 }
@@ -84,10 +87,12 @@ pub fn fetch_trace_via_proxy_retry(
 pub fn fetch_trace_via_proxy(
     proxy_type: ProxyType,
     port: u16,
+    ctx: Option<eframe::egui::Context>,
 ) -> Receiver<Result<TraceInfo, String>> {
     let (tx, rx) = mpsc::channel();
+    let tx = WakeTx::new(tx, ctx);
     std::thread::spawn(move || {
-        let _ = tx.send(trace_via_proxy_once(
+        tx.send(trace_via_proxy_once(
             proxy_type,
             port,
             Duration::from_secs(15),
@@ -96,15 +101,37 @@ pub fn fetch_trace_via_proxy(
     rx
 }
 
+/// Cek trace berkala untuk indikator aktivitas mode Proxy (F23):
+/// mengembalikan info trace + latensi request (ms). Kegagalan di
+/// sini tidak pernah memutus sesi; pemanggil hanya mencatatnya.
+pub fn fetch_trace_latency(
+    proxy_type: ProxyType,
+    port: u16,
+    ctx: Option<eframe::egui::Context>,
+) -> Receiver<Result<(TraceInfo, u64), String>> {
+    let (tx, rx) = mpsc::channel();
+    let tx = WakeTx::new(tx, ctx);
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let result = trace_via_proxy_once(proxy_type, port, Duration::from_secs(10))
+            .map(|info| (info, started.elapsed().as_millis() as u64));
+        tx.send(result);
+    });
+    rx
+}
+
 /// Cek trace langsung untuk mode TUN: tanpa proxy, karena egress
 /// jaringan sudah diarahkan lewat tunnel oleh helper.
-pub fn fetch_trace_direct() -> Receiver<Result<TraceInfo, String>> {
+pub fn fetch_trace_direct(
+    ctx: Option<eframe::egui::Context>,
+) -> Receiver<Result<TraceInfo, String>> {
     let (tx, rx) = mpsc::channel();
+    let tx = WakeTx::new(tx, ctx);
     std::thread::spawn(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(15))
             .build();
-        let _ = tx.send(fetch_trace(agent));
+        tx.send(fetch_trace(agent));
     });
     rx
 }

@@ -84,7 +84,8 @@ jobs:
             sudo bash scripts/install-helper-dev.sh ./dist
             usque-gui
           Sesudah install, connect/stop TUN tanpa prompt password.
-          Uninstall bersih: sudo bash scripts/uninstall-helper-dev.sh
+          Uninstall bersih: dari GUI Pengaturan > Uninstall Usque,
+          atau manual: sudo bash scripts/uninstall-helper-dev.sh --yes
 
           Verifikasi integritas: cd dist && sha256sum -c SHA256SUMS
           EOF

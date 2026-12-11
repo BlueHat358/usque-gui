@@ -1,14 +1,15 @@
-use crate::core_proc::{run_once, CoreMsg, CoreProc};
+use crate::core_proc::{run_once, CoreMsg, CoreProc, WakeTx};
 use crate::helper_client::{map_helper_state, HelperClient, HelperOutcome, StartTunParams};
 use crate::paths;
 use crate::system_proxy::{ApplyOutcome, SystemProxyManager, SystemRunner};
 use crate::trace_client::{
-    fetch_trace_direct, fetch_trace_via_proxy, fetch_trace_via_proxy_retry, trace_via_socks_once,
+    fetch_trace_direct, fetch_trace_latency, fetch_trace_via_proxy, fetch_trace_via_proxy_retry,
+    trace_via_socks_once,
 };
 use crate::tray::{spawn_tray, TrayCmd, TrayHandle};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use usque_logic::core_args::{
@@ -16,7 +17,8 @@ use usque_logic::core_args::{
 };
 use usque_logic::tray::{
     backend_log_id, hide_plan, icon_kind, on_tray_disconnect, on_window_close, quit_may_proceed,
-    restore_plan, BackendDecision, DisconnectAction, WindowBackend, WindowCloseAction,
+    restore_plan, should_tick_periodic, BackendDecision, DisconnectAction, WindowBackend,
+    WindowCloseAction,
 };
 use usque_logic::wizard::{
     can_advance, config_looks_valid, identity_initial_phase, identity_phase_on_interrupted,
@@ -25,8 +27,12 @@ use usque_logic::wizard::{
     IdentityMethod, IdentityPhase, WizardFacts, WizardStep,
 };
 use usque_logic::{
-    parse_status_line, plan_attempts, redact_secrets, transition, Event, Mode, ProxyBackend,
-    ProxyType, Settings, StatusKind, TraceInfo, Transport, WarpStatus, Winner,
+    classify_license_failure, format_bytes, format_rate, license_failure_key, license_notice,
+    parse_status_line, plan_attempts, plan_uninstall, rate_between, redact_secrets,
+    render_filtered, session_total, transition, uninstall_confirmation_text, Event, LicenseNotice,
+    LogEntry, LogFilter, LogLevel, Mode, ProxyBackend, ProxyType, RateHistory, Settings,
+    StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep,
+    WarpStatus, Winner,
 };
 
 fn backend_labels(backends: &[ProxyBackend]) -> String {
@@ -56,7 +62,7 @@ pub struct UsqueApp {
     // Sesi TUN lewat helper (M2): channel hasil worker thread, flag
     // berhenti polling, dan stage/pesan helper terakhir untuk UI.
     tun_rx: Option<Receiver<TunMsg>>,
-    tun_tx: Option<Sender<TunMsg>>,
+    tun_tx: Option<WakeTx<TunMsg>>,
     tun_stop: Option<Arc<AtomicBool>>,
     helper_stage: Option<String>,
     helper_message: Option<String>,
@@ -69,8 +75,35 @@ pub struct UsqueApp {
     // Proxy sistem (F18): snapshot/backup/apply/restore SOCKS lokal.
     system_proxy: SystemProxyManager,
     diag_rx: Option<Receiver<DiagMsg>>,
-    log: Vec<String>,
+    // Log berlevel (F24): entri + filter + teks render untuk TextEdit.
+    log: Vec<LogEntry>,
+    log_filter: LogFilter,
+    diag_log_text: String,
+    diag_log_dirty: bool,
+    diag_autoscroll: bool,
     notice: Option<String>,
+    // Pemberitahuan lisensi WARP+ (temuan m4): kuning, bisa ditutup,
+    // kegagalan identik tidak dimunculkan lagi dalam sesi ini.
+    license_notice: Option<LicenseNotice>,
+    license_dismissed: std::collections::HashSet<String>,
+    // Context egui untuk membangunkan frame dari thread pekerja.
+    egui_ctx: Option<egui::Context>,
+    // Indikator trafik (F23).
+    traffic_start: Option<TrafficSample>,
+    traffic_prev: Option<TrafficSample>,
+    traffic_rate: TrafficRate,
+    traffic_history: RateHistory,
+    traffic_last_sample: Option<Instant>,
+    traffic_started_at: Option<Instant>,
+    trace_latency_ms: Option<u64>,
+    trace_last_at: Option<Instant>,
+    latency_rx: Option<Receiver<Result<(TraceInfo, u64), String>>>,
+    // Uninstall bersih dari GUI (F22).
+    uninstall_confirm: bool,
+    uninstall_delete_config: bool,
+    uninstall_pending: bool,
+    uninstall_rx: Option<Receiver<WizardInstallMsg>>,
+    uninstall_done: Option<String>,
     // Tray StatusNotifier (F19): None bila host tidak tersedia.
     tray: Option<TrayHandle>,
     // Menu tray Keluar menunggu cleanup bersih sebelum proses keluar.
@@ -218,7 +251,31 @@ impl UsqueApp {
             ),
             diag_rx: None,
             log: Vec::new(),
+            log_filter: LogFilter::for_build(cfg!(debug_assertions)),
+            diag_log_text: String::new(),
+            diag_log_dirty: true,
+            diag_autoscroll: true,
             notice: None,
+            license_notice: None,
+            license_dismissed: std::collections::HashSet::new(),
+            egui_ctx: None,
+            traffic_start: None,
+            traffic_prev: None,
+            traffic_rate: TrafficRate {
+                down_bps: 0.0,
+                up_bps: 0.0,
+            },
+            traffic_history: RateHistory::new(60),
+            traffic_last_sample: None,
+            traffic_started_at: None,
+            trace_latency_ms: None,
+            trace_last_at: None,
+            latency_rx: None,
+            uninstall_confirm: false,
+            uninstall_delete_config: false,
+            uninstall_pending: false,
+            uninstall_rx: None,
+            uninstall_done: None,
             tray: None,
             quit_pending: false,
             quit_started: None,
@@ -261,7 +318,7 @@ impl UsqueApp {
     /// run_native; keputusan + konsekuensinya dicatat di log startup.
     pub fn with_backend(decision: BackendDecision) -> Self {
         let mut app = Self::new_with_backend(decision.backend);
-        app.push_log(backend_log_id(&decision).into());
+        app.push_log_debug(backend_log_id(&decision).into());
         app
     }
 }
@@ -286,10 +343,36 @@ fn save_settings(settings: &Settings) {
 
 impl UsqueApp {
     fn push_log(&mut self, line: String) {
-        self.log.push(redact_secrets(&line));
-        if self.log.len() > 500 {
-            self.log.drain(..100);
+        self.push_log_level(LogLevel::Info, line);
+    }
+
+    fn push_log_level(&mut self, level: LogLevel, line: String) {
+        self.log.push(LogEntry {
+            level,
+            text: redact_secrets(&line),
+        });
+        if self.log.len() > 1000 {
+            self.log.drain(..200);
         }
+        self.diag_log_dirty = true;
+    }
+
+    fn push_log_debug(&mut self, line: String) {
+        self.push_log_level(LogLevel::Debug, line);
+    }
+
+    fn push_log_warn(&mut self, line: String) {
+        self.push_log_level(LogLevel::Warning, line);
+    }
+
+    fn push_log_error(&mut self, line: String) {
+        self.push_log_level(LogLevel::Error, line);
+    }
+
+    /// Clone context egui untuk thread pekerja (None sebelum frame
+    /// pertama; spawn hanya terjadi sesudahnya).
+    fn wake_ctx(&self) -> Option<egui::Context> {
+        self.egui_ctx.clone()
     }
 
     /// Catat durasi dari klik Stop & Keluar sampai perintah Close
@@ -305,8 +388,20 @@ impl UsqueApp {
 
     fn apply(&mut self, event: Event) {
         match transition(&self.state, &event) {
-            Ok(next) => self.state = next,
-            Err(e) => self.push_log(format!("transisi ditolak: {e}")),
+            Ok(next) => {
+                // Kegagalan masuk log level Error (F24).
+                match &next {
+                    usque_logic::State::Error { detail, .. } => {
+                        self.push_log_error(format!("error: {detail}"));
+                    }
+                    usque_logic::State::CleanupFailed { detail } => {
+                        self.push_log_error(format!("cleanup gagal: {detail}"));
+                    }
+                    _ => {}
+                }
+                self.state = next;
+            }
+            Err(e) => self.push_log_warn(format!("transisi ditolak: {e}")),
         }
     }
 
@@ -503,6 +598,7 @@ impl UsqueApp {
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel::<WizardInstallMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
         self.wizard_install_rx = Some(rx);
         self.push_log(format!(
             "wizard: install helper via pkexec ({} {})",
@@ -527,13 +623,13 @@ impl UsqueApp {
                         .into_iter()
                         .rev()
                     {
-                        let _ = tx.send(WizardInstallMsg::Log(line.to_string()));
+                        tx.send(WizardInstallMsg::Log(line.to_string()));
                     }
                     if o.status.success() {
-                        let _ = tx.send(WizardInstallMsg::Done(Ok(())));
+                        tx.send(WizardInstallMsg::Done(Ok(())));
                     } else {
                         let err = String::from_utf8_lossy(&o.stderr).into_owned();
-                        let _ = tx.send(WizardInstallMsg::Done(Err(format!(
+                        tx.send(WizardInstallMsg::Done(Err(format!(
                             "install gagal ({}): {}",
                             o.status,
                             err.trim()
@@ -541,7 +637,7 @@ impl UsqueApp {
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(WizardInstallMsg::Done(Err(format!(
+                    tx.send(WizardInstallMsg::Done(Err(format!(
                         "pkexec tidak bisa dijalankan: {e}"
                     ))));
                 }
@@ -591,6 +687,7 @@ impl UsqueApp {
             paths::core_binary(),
             paths::warp_config_path(),
             build_register_args(),
+            self.wake_ctx(),
         ));
         self.push_log("register: menjalankan core register…".into());
     }
@@ -638,7 +735,12 @@ impl UsqueApp {
             Mode::Proxy => {
                 self.apply(Event::Connect(Mode::Proxy));
                 let args = build_proxy_args(&self.settings);
-                match CoreProc::spawn(&paths::core_binary(), &paths::warp_config_path(), &args) {
+                match CoreProc::spawn(
+                    &paths::core_binary(),
+                    &paths::warp_config_path(),
+                    &args,
+                    self.wake_ctx(),
+                ) {
                     Ok((proc, rx)) => {
                         self.core = Some(proc);
                         self.core_rx = Some(rx);
@@ -654,6 +756,7 @@ impl UsqueApp {
                         self.trace_rx = Some(fetch_trace_via_proxy_retry(
                             self.settings.proxy_type,
                             self.settings.proxy_port,
+                            self.wake_ctx(),
                         ));
                     }
                     Err(e) => {
@@ -690,6 +793,7 @@ impl UsqueApp {
         );
         self.apply(Event::Connect(Mode::Tun));
         let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
         let stop = Arc::new(AtomicBool::new(false));
         self.tun_rx = Some(rx);
         self.tun_tx = Some(tx.clone());
@@ -718,6 +822,7 @@ impl UsqueApp {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
         let stop = Arc::new(AtomicBool::new(false));
         self.tun_rx = Some(rx);
         self.tun_tx = Some(tx.clone());
@@ -734,7 +839,7 @@ impl UsqueApp {
         if self.tun_tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<TunMsg>();
             self.tun_rx = Some(rx);
-            self.tun_tx = Some(tx);
+            self.tun_tx = Some(WakeTx::new(tx, self.wake_ctx()));
             self.tun_stop = Some(Arc::new(AtomicBool::new(true)));
         }
         if let Some(tx) = self.tun_tx.clone() {
@@ -764,9 +869,14 @@ impl UsqueApp {
             match crate::x11_hide::show(self.x11_window) {
                 Ok(win) => {
                     self.x11_window = Some(win);
+                    // Samakan state winit dengan map x11rb agar frame
+                    // berikutnya tidak dianggap tersembunyi.
+                    if plan.set_visible_true {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
                 }
                 Err(e) => {
-                    self.push_log(format!(
+                    self.push_log_warn(format!(
                         "map X11 langsung gagal ({e}); fallback Visible(true)"
                     ));
                     if plan.set_visible_true {
@@ -784,7 +894,7 @@ impl UsqueApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if self.window_hidden {
-            self.push_log("jendela ditampilkan lagi dari tray".into());
+            self.push_log_debug("jendela ditampilkan lagi dari tray".into());
         }
         self.window_hidden = false;
     }
@@ -806,10 +916,16 @@ impl UsqueApp {
             match crate::x11_hide::hide(self.x11_window) {
                 Ok(win) => {
                     self.x11_window = Some(win);
+                    // Visible(false) menyertai unmap: state winit
+                    // konsisten tersembunyi sehingga swap buffer
+                    // frame sisa tidak me-remap jendela (temuan m4).
+                    if plan.set_visible_false {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
                     how = format!("unmap X11 langsung (window {win:#x})");
                 }
                 Err(e) => {
-                    self.push_log(format!(
+                    self.push_log_warn(format!(
                         "unmap X11 langsung gagal ({e}); fallback Visible(false)"
                     ));
                     if plan.set_visible_false {
@@ -822,7 +938,7 @@ impl UsqueApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         self.window_hidden = true;
-        self.push_log(format!(
+        self.push_log_debug(format!(
             "jendela disembunyikan ke tray ({how}); TUN/proxy tetap jalan"
         ));
     }
@@ -851,7 +967,7 @@ impl UsqueApp {
                         }
                     }
                     TrayCmd::Connect => {
-                        self.push_log("tray: Hubungkan".into());
+                        self.push_log_debug("tray: Hubungkan".into());
                         self.connect();
                         // Bila connect terhalang (belum register, settings
                         // tidak valid, CleanupFailed), tampilkan jendela
@@ -862,13 +978,13 @@ impl UsqueApp {
                     }
                     TrayCmd::Disconnect => {
                         if on_tray_disconnect(&self.state) == DisconnectAction::StartDisconnect {
-                            self.push_log("tray: Putuskan".into());
+                            self.push_log_debug("tray: Putuskan".into());
                             self.disconnect();
                         }
                     }
                     TrayCmd::Quit => {
                         self.quit_started = Some(Instant::now());
-                        self.push_log("tray: Stop & Keluar".into());
+                        self.push_log_debug("tray: Stop & Keluar".into());
                         // Keluar langsung hanya bila benar-benar bersih:
                         // state terputus DAN tidak ada core/TUN hidup.
                         // State Error dengan core masih jalan (mis.
@@ -913,7 +1029,7 @@ impl UsqueApp {
         // proses seperti biasa (daemon helper tetap persisten).
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             let action = on_window_close(self.tray_available());
-            self.push_log(format!(
+            self.push_log_debug(format!(
                 "tombol X: close_requested, tray_available={}, aksi={action:?}, backend={:?}",
                 self.tray_available(),
                 self.backend
@@ -923,11 +1039,21 @@ impl UsqueApp {
                 WindowCloseAction::ExitProcess => {}
             }
         }
+        let tray_title = {
+            let mut title = format!("Usque — {}", self.state.label_id());
+            if matches!(self.state, usque_logic::State::Connected { .. })
+                && self.active_mode() == Mode::Tun
+            {
+                title.push_str(&format!(
+                    " · ↓{} ↑{}",
+                    format_rate(self.traffic_rate.down_bps),
+                    format_rate(self.traffic_rate.up_bps)
+                ));
+            }
+            title
+        };
         if let Some(tray) = &mut self.tray {
-            tray.update(
-                icon_kind(&self.state),
-                format!("Usque — {}", self.state.label_id()),
-            );
+            tray.update(icon_kind(&self.state), tray_title);
         }
     }
 
@@ -989,6 +1115,7 @@ impl UsqueApp {
         };
         let endpoint = self.settings.endpoint_v4.clone();
         let (tx, rx) = std::sync::mpsc::channel::<DiagMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
         self.diag_rx = Some(rx);
         self.push_log("diagnosa otomatis dimulai…".into());
         std::thread::spawn(move || {
@@ -996,10 +1123,10 @@ impl UsqueApp {
             let mut winner = None;
             for (i, attempt) in plan.iter().enumerate() {
                 let local_port = 11081 + i as u16;
-                let _ = tx.send(DiagMsg::Log(format!("mencoba {}", attempt.label_id())));
+                tx.send(DiagMsg::Log(format!("mencoba {}", attempt.label_id())));
                 match attempt_passes(attempt, local_port) {
                     Ok(true) => {
-                        let _ = tx.send(DiagMsg::Log(format!("LULUS: {}", attempt.label_id())));
+                        tx.send(DiagMsg::Log(format!("LULUS: {}", attempt.label_id())));
                         winner = Some(attempt.to_winner());
                         break;
                     }
@@ -1008,18 +1135,266 @@ impl UsqueApp {
                         // Core tidak bisa dijalankan sama sekali: percobaan
                         // berikutnya pasti gagal juga, berhenti dengan
                         // alasan yang jelas alih-alih "tidak ada yang lulus".
-                        let _ = tx.send(DiagMsg::Log(format!("diagnosa berhenti: {e}")));
+                        tx.send(DiagMsg::Log(format!("diagnosa berhenti: {e}")));
                         break;
                     }
                 }
             }
-            let _ = tx.send(DiagMsg::Done(winner));
+            tx.send(DiagMsg::Done(winner));
         });
+    }
+
+    /// Indikator trafik (F23). TUN: sampel counter usque0 tiap ±1
+    /// detik saat jendela terlihat. Proxy: trace berkala ringan
+    /// (±10 detik) sebagai indikasi aktivitas + latensi; kegagalannya
+    /// tidak pernah memutus sesi.
+    fn poll_traffic(&mut self) {
+        let connected = matches!(self.state, usque_logic::State::Connected { .. });
+        if !connected {
+            self.traffic_start = None;
+            self.traffic_prev = None;
+            self.traffic_started_at = None;
+            self.traffic_rate = TrafficRate {
+                down_bps: 0.0,
+                up_bps: 0.0,
+            };
+            self.traffic_history.clear();
+            self.trace_latency_ms = None;
+            self.latency_rx = None;
+            return;
+        }
+        if self.window_hidden {
+            return;
+        }
+        match self.active_mode() {
+            Mode::Tun => {
+                let due = self
+                    .traffic_last_sample
+                    .map(|t| t.elapsed() >= Duration::from_secs(1))
+                    .unwrap_or(true);
+                if due {
+                    self.traffic_last_sample = Some(Instant::now());
+                    if let Some(sample) = read_tun_traffic_sample() {
+                        if self.traffic_start.is_none() {
+                            self.traffic_start = Some(sample);
+                            self.traffic_started_at = Some(Instant::now());
+                        }
+                        if let Some(prev) = self.traffic_prev {
+                            self.traffic_rate = rate_between(&prev, &sample);
+                            self.traffic_history.push(self.traffic_rate);
+                        }
+                        self.traffic_prev = Some(sample);
+                    }
+                }
+            }
+            Mode::Proxy => {
+                if let Some(rx) = self.latency_rx.take() {
+                    match rx.try_recv() {
+                        Ok(Ok((info, ms))) => {
+                            self.trace_latency_ms = Some(ms);
+                            self.trace_last_at = Some(Instant::now());
+                            if info.warp.is_warp() {
+                                self.trace = Some(info);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            self.push_log_warn(format!(
+                                "cek aktivitas proxy gagal (sesi tetap jalan): {e}"
+                            ));
+                            self.trace_last_at = Some(Instant::now());
+                        }
+                        Err(_) => self.latency_rx = Some(rx),
+                    }
+                }
+                let due = self
+                    .trace_last_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                    .unwrap_or(true);
+                if due && self.latency_rx.is_none() {
+                    self.trace_last_at = Some(Instant::now());
+                    self.latency_rx = Some(fetch_trace_latency(
+                        self.settings.proxy_type,
+                        self.settings.proxy_port,
+                        self.wake_ctx(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Mulai uninstall bersih (F22) sesudah konfirmasi dua langkah.
+    fn start_uninstall(&mut self) {
+        let script = Self::uninstall_script_path();
+        let facts = UninstallFacts {
+            session_active: self.core.is_some()
+                || self.tun_session_active()
+                || matches!(
+                    self.state,
+                    usque_logic::State::Connecting { .. }
+                        | usque_logic::State::Connected { .. }
+                        | usque_logic::State::Disconnecting
+                        | usque_logic::State::CleanupFailed { .. }
+                ),
+            script_available: script.is_some(),
+            delete_config: self.uninstall_delete_config,
+        };
+        let Some(plan) = plan_uninstall(&facts) else {
+            self.notice = Some(
+                "Skrip uninstall tidak ditemukan di paket ini. Jalankan manual:                  sudo bash scripts/uninstall-helper-dev.sh --yes"
+                    .into(),
+            );
+            return;
+        };
+        self.uninstall_confirm = false;
+        self.uninstall_done = None;
+        self.push_log(format!(
+            "uninstall dimulai: {} langkah{}",
+            plan.len(),
+            if facts.delete_config {
+                " (termasuk hapus config)"
+            } else {
+                ""
+            }
+        ));
+        if plan.contains(&UninstallStep::StopSession) {
+            self.uninstall_pending = true;
+            self.disconnect();
+        } else {
+            self.run_uninstall_script(script.expect("plan ada berarti skrip ada"));
+        }
+    }
+
+    fn run_uninstall_script(&mut self, script: std::path::PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel::<WizardInstallMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
+        self.uninstall_rx = Some(rx);
+        self.push_log(format!(
+            "uninstall: menjalankan skrip via pkexec ({})",
+            script.display()
+        ));
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("pkexec")
+                .arg("bash")
+                .arg(&script)
+                .arg("--yes")
+                .output();
+            match out {
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                    for line in text
+                        .lines()
+                        .rev()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                    {
+                        tx.send(WizardInstallMsg::Log(line.to_string()));
+                    }
+                    if o.status.success() {
+                        tx.send(WizardInstallMsg::Done(Ok(())));
+                    } else {
+                        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+                        tx.send(WizardInstallMsg::Done(Err(format!(
+                            "uninstall gagal ({}): {}",
+                            o.status,
+                            err.trim()
+                        ))));
+                    }
+                }
+                Err(e) => {
+                    tx.send(WizardInstallMsg::Done(Err(format!(
+                        "pkexec tidak bisa dijalankan: {e}"
+                    ))));
+                }
+            }
+        });
+    }
+
+    fn poll_uninstall(&mut self) {
+        if self.uninstall_pending {
+            if matches!(self.state, usque_logic::State::Disconnected)
+                && self.core.is_none()
+                && !self.tun_session_active()
+            {
+                self.uninstall_pending = false;
+                if let Some(script) = Self::uninstall_script_path() {
+                    self.run_uninstall_script(script);
+                } else {
+                    self.notice = Some(
+                        "Skrip uninstall tidak ditemukan. Jalankan manual:                          sudo bash scripts/uninstall-helper-dev.sh --yes"
+                            .into(),
+                    );
+                }
+            } else if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
+                self.uninstall_pending = false;
+                self.push_log_error(
+                    "uninstall dibatalkan: cleanup TUN gagal; selesaikan cleanup dulu".into(),
+                );
+                self.notice = Some(
+                    "Uninstall dibatalkan: cleanup TUN gagal. Selesaikan cleanup                      (Putuskan) sebelum uninstall."
+                        .into(),
+                );
+            }
+        }
+        let Some(rx) = self.uninstall_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                WizardInstallMsg::Log(line) => self.push_log(format!("uninstall: {line}")),
+                WizardInstallMsg::Done(Ok(())) => {
+                    keep = false;
+                    let mut summary = String::from(
+                        "Uninstall selesai: daemon helper, unit systemd, policy + rule                          polkit, dan binary terpasang sudah dicopot.",
+                    );
+                    if self.uninstall_delete_config {
+                        match std::fs::remove_dir_all(paths::config_dir()) {
+                            Ok(()) => {
+                                summary.push_str(" Config dan akun WARP tersimpan juga dihapus.")
+                            }
+                            Err(e) => summary.push_str(&format!(
+                                " Config gagal dihapus ({e}); hapus manual ~/.config/usque-gui."
+                            )),
+                        }
+                    } else {
+                        summary.push_str(
+                            " Config dan akun WARP tersimpan tetap ada di ~/.config/usque-gui.",
+                        );
+                    }
+                    self.push_log(summary.clone());
+                    self.uninstall_done = Some(summary);
+                }
+                WizardInstallMsg::Done(Err(e)) => {
+                    keep = false;
+                    self.push_log_error(e.clone());
+                    self.notice = Some(e);
+                }
+            }
+        }
+        if keep {
+            self.uninstall_rx = Some(rx);
+        }
+    }
+
+    /// Cari skrip uninstall di paket (pola sama dengan install wizard).
+    fn uninstall_script_path() -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("../scripts/uninstall-helper-dev.sh"));
+                candidates.push(dir.join("scripts/uninstall-helper-dev.sh"));
+            }
+        }
+        candidates.push(std::path::PathBuf::from("scripts/uninstall-helper-dev.sh"));
+        candidates.into_iter().find(|p| p.exists())
     }
 
     fn poll_channels(&mut self, ctx: &egui::Context) {
         let mut request_repaint = false;
         self.poll_wizard_install();
+        self.poll_uninstall();
         // Tes wizard lolos begitu sesi terhubung dan trace membuktikan
         // warp aktif (On/Plus).
         if self.wizard_active
@@ -1056,6 +1431,7 @@ impl UsqueApp {
                                         self.trace_rx = Some(fetch_trace_via_proxy(
                                             self.settings.proxy_type,
                                             self.settings.proxy_port,
+                                            self.wake_ctx(),
                                         ));
                                     }
                                 }
@@ -1162,9 +1538,20 @@ impl UsqueApp {
                                 self.push_log("wizard: license key WARP+ terpasang".into());
                             }
                             Err(e) => {
-                                self.notice = Some(format!(
-                                    "License key gagal dipasang: {}. Akun gratis tetap bisa dipakai.",
-                                    redact_secrets(&e)
+                                // Temuan m4: error mentah membingungkan.
+                                // Klasifikasikan, tampilkan pemberitahuan
+                                // kuning yang jelas; raw hanya ke Debug.
+                                let raw = redact_secrets(&e);
+                                self.push_log_debug(format!("license key gagal (raw): {raw}"));
+                                let kind = classify_license_failure(&raw);
+                                let key = license_failure_key(&raw);
+                                if !self.license_dismissed.contains(&key)
+                                    && !self.license_dismissed.contains(&format!("{kind:?}"))
+                                {
+                                    self.license_notice = Some(license_notice(kind));
+                                }
+                                self.push_log_warn(format!(
+                                    "lisensi WARP+ ditolak ({kind:?}); akun gratis aktif"
                                 ));
                             }
                         }
@@ -1184,6 +1571,7 @@ impl UsqueApp {
                                             paths::core_binary(),
                                             paths::warp_config_path(),
                                             build_account_set_args(&key),
+                                            self.wake_ctx(),
                                         ));
                                         self.push_log("wizard: memasang license key WARP+…".into());
                                     } else {
@@ -1263,11 +1651,6 @@ impl UsqueApp {
         if request_repaint {
             ctx.request_repaint();
         }
-        // Selama sesi TUN aktif, bangun berkala agar hasil polling
-        // helper diproses tanpa menunggu interaksi pengguna.
-        if self.tun_tx.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
         // Fokus X11 sekali di awal: tanpa fokus, klik pertama pada
         // X hanya memfokuskan jendela XWayland di KWin dan klik
         // kedua baru menutup (gejala "harus 2x klik pertama kali").
@@ -1277,13 +1660,10 @@ impl UsqueApp {
                 self.x11_focused = true;
             }
         }
-        // Selama jendela tersembunyi di tray, event loop winit bisa
-        // tidur lama dan perintah tray (Buka/Putuskan/Stop & Keluar)
-        // terasa lambat diproses. Tick 100 ms menjaga tray responsif;
-        // frame tersembunyi tidak menggambar apa pun yang mahal.
-        if self.window_hidden {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+        // Saat tersembunyi TIDAK ada repaint berkala (temuan m4):
+        // swap buffer tiap frame me-remap jendela XWayland sesudah
+        // unmap. Tray + thread pekerja membangunkan frame lewat
+        // request_repaint (WakeTx / wake tray).
     }
 
     fn set_helper_status(&mut self, stage: String, message: String, log_on_change: bool) {
@@ -1323,7 +1703,7 @@ impl UsqueApp {
                         "TUN terhubung lewat helper; verifikasi WARP (trace langsung)…".into(),
                     );
                     // F14: route default sudah lewat TUN, trace langsung.
-                    self.trace_rx = Some(fetch_trace_direct());
+                    self.trace_rx = Some(fetch_trace_direct(self.wake_ctx()));
                 }
                 true
             }
@@ -1436,7 +1816,7 @@ impl UsqueApp {
                 self.push_log(
                     "TUN sudah terhubung lewat helper; sesi yang berjalan diadopsi.".into(),
                 );
-                self.trace_rx = Some(fetch_trace_direct());
+                self.trace_rx = Some(fetch_trace_direct(self.wake_ctx()));
                 true
             }
             TunMsg::StartupCleanupFailed { detail } => {
@@ -1500,18 +1880,18 @@ fn wait_or_stop(stop: &AtomicBool, dur: Duration) -> bool {
 /// Worker sinkronisasi startup: satu kali status ke helper.
 /// Connected → adopsi + polling; InProgress → tunggu connected;
 /// CleanupFailed → laporkan; selain itu sesi dibersihkan diam-diam.
-fn tun_startup_sync_worker(tx: Sender<TunMsg>, stop: Arc<AtomicBool>) {
+fn tun_startup_sync_worker(tx: WakeTx<TunMsg>, stop: Arc<AtomicBool>) {
     let client = HelperClient::from_env();
     match client.status() {
         Ok(resp) => match map_helper_state(&resp) {
             HelperOutcome::Connected { stage, message } => {
-                let _ = tx.send(TunMsg::StartupConnected { stage, message });
+                tx.send(TunMsg::StartupConnected { stage, message });
                 tun_poll_loop(&client, &tx, &stop);
             }
             HelperOutcome::InProgress { .. } => {
                 // TUN sedang starting/stopping saat GUI dibuka:
                 // perlakukan sebagai sesi berjalan yang diadopsi.
-                let _ = tx.send(TunMsg::StartupConnected {
+                tx.send(TunMsg::StartupConnected {
                     stage: "startup".into(),
                     message: "helper sedang memproses TUN; menunggu status akhir…".into(),
                 });
@@ -1520,47 +1900,47 @@ fn tun_startup_sync_worker(tx: Sender<TunMsg>, stop: Arc<AtomicBool>) {
                 }
             }
             HelperOutcome::CleanupFailed { detail } => {
-                let _ = tx.send(TunMsg::StartupCleanupFailed { detail });
+                tx.send(TunMsg::StartupCleanupFailed { detail });
             }
             HelperOutcome::Error { stage, detail } => {
-                let _ = tx.send(TunMsg::StartupCleanupFailed {
+                tx.send(TunMsg::StartupCleanupFailed {
                     detail: format!("[{stage}] {detail}"),
                 });
             }
             HelperOutcome::Disconnected { .. } => {
-                let _ = tx.send(TunMsg::StartupIdle);
+                tx.send(TunMsg::StartupIdle);
             }
         },
         Err(_) => {
             // Helper tidak ada/tidak menjawab saat startup bukan
             // error pengguna; mode TUN akan melaporkannya saat dipakai.
-            let _ = tx.send(TunMsg::StartupIdle);
+            tx.send(TunMsg::StartupIdle);
         }
     }
 }
 
-fn tun_worker(params: StartTunParams, tx: Sender<TunMsg>, stop: Arc<AtomicBool>) {
+fn tun_worker(params: StartTunParams, tx: WakeTx<TunMsg>, stop: Arc<AtomicBool>) {
     let client = HelperClient::from_env();
     let connected = match client.start_tun(&params) {
         Ok(resp) => match map_helper_state(&resp) {
             HelperOutcome::Connected { stage, message } => {
-                let _ = tx.send(TunMsg::Connected { stage, message });
+                tx.send(TunMsg::Connected { stage, message });
                 true
             }
             HelperOutcome::InProgress { stage, message } => {
-                let _ = tx.send(TunMsg::Progress { stage, message });
+                tx.send(TunMsg::Progress { stage, message });
                 tun_wait_connected(&client, &tx, &stop)
             }
             HelperOutcome::Error { stage, detail } => {
-                let _ = tx.send(TunMsg::Failed { stage, detail });
+                tx.send(TunMsg::Failed { stage, detail });
                 false
             }
             HelperOutcome::CleanupFailed { detail } => {
-                let _ = tx.send(TunMsg::CleanupFailed { detail });
+                tx.send(TunMsg::CleanupFailed { detail });
                 false
             }
             HelperOutcome::Disconnected { stage, message } => {
-                let _ = tx.send(TunMsg::Failed {
+                tx.send(TunMsg::Failed {
                     stage,
                     detail: if message.trim().is_empty() {
                         "helper berhenti sebelum TUN terhubung".into()
@@ -1572,7 +1952,7 @@ fn tun_worker(params: StartTunParams, tx: Sender<TunMsg>, stop: Arc<AtomicBool>)
             }
         },
         Err(e) => {
-            let _ = tx.send(TunMsg::Failed {
+            tx.send(TunMsg::Failed {
                 stage: e.stage().to_string(),
                 detail: e.user_message(),
             });
@@ -1594,8 +1974,9 @@ fn tun_worker(params: StartTunParams, tx: Sender<TunMsg>, stop: Arc<AtomicBool>)
 /// Helper menjawab starting: poll status sampai connected/error.
 /// Batas 120 detik: start asinkron helper mencakup prompt polkit yang
 /// dijawab manusia + handshake MASQUE di jaringan lambat.
-fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) -> bool {
+fn tun_wait_connected(client: &HelperClient, tx: &WakeTx<TunMsg>, stop: &AtomicBool) -> bool {
     let mut failures = 0u32;
+    let mut last_progress: Option<(String, String)> = None;
     for _ in 0..120 {
         if wait_or_stop(stop, Duration::from_secs(1)) {
             let _ = client.stop_tun();
@@ -1604,23 +1985,26 @@ fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicB
         match client.status() {
             Ok(resp) => match map_helper_state(&resp) {
                 HelperOutcome::Connected { stage, message } => {
-                    let _ = tx.send(TunMsg::Connected { stage, message });
+                    tx.send(TunMsg::Connected { stage, message });
                     return true;
                 }
                 HelperOutcome::InProgress { stage, message } => {
                     failures = 0;
-                    let _ = tx.send(TunMsg::Progress { stage, message });
+                    if last_progress.as_ref() != Some(&(stage.clone(), message.clone())) {
+                        last_progress = Some((stage.clone(), message.clone()));
+                        tx.send(TunMsg::Progress { stage, message });
+                    }
                 }
                 HelperOutcome::Error { stage, detail } => {
-                    let _ = tx.send(TunMsg::Failed { stage, detail });
+                    tx.send(TunMsg::Failed { stage, detail });
                     return false;
                 }
                 HelperOutcome::CleanupFailed { detail } => {
-                    let _ = tx.send(TunMsg::CleanupFailed { detail });
+                    tx.send(TunMsg::CleanupFailed { detail });
                     return false;
                 }
                 HelperOutcome::Disconnected { stage, message } => {
-                    let _ = tx.send(TunMsg::Failed {
+                    tx.send(TunMsg::Failed {
                         stage,
                         detail: if message.trim().is_empty() {
                             "helper berhenti sebelum TUN terhubung".into()
@@ -1634,7 +2018,7 @@ fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicB
             Err(e) => {
                 failures += 1;
                 if failures >= 3 {
-                    let _ = tx.send(TunMsg::Failed {
+                    tx.send(TunMsg::Failed {
                         stage: e.stage().to_string(),
                         detail: e.user_message(),
                     });
@@ -1644,7 +2028,7 @@ fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicB
         }
     }
     let _ = client.stop_tun();
-    let _ = tx.send(TunMsg::Failed {
+    tx.send(TunMsg::Failed {
         stage: "helper".into(),
         detail: "helper tidak mencapai status connected dalam 120 detik; TUN dibatalkan".into(),
     });
@@ -1653,8 +2037,11 @@ fn tun_wait_connected(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicB
 
 /// Polling status helper selama Connected{Tun}. TUN yang hilang
 /// (error/disconnected/helper mati) dilaporkan jujur lewat PollLost.
-fn tun_poll_loop(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) {
+fn tun_poll_loop(client: &HelperClient, tx: &WakeTx<TunMsg>, stop: &AtomicBool) {
     let mut failures = 0u32;
+    // Progress hanya dikirim saat berubah: GUI tersembunyi tidak
+    // dibangunkan tiap 2 detik untuk status yang sama (temuan m4).
+    let mut last_progress: Option<(String, String)> = None;
     loop {
         if wait_or_stop(stop, Duration::from_secs(2)) {
             return;
@@ -1664,10 +2051,13 @@ fn tun_poll_loop(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) 
                 HelperOutcome::Connected { stage, message }
                 | HelperOutcome::InProgress { stage, message } => {
                     failures = 0;
-                    let _ = tx.send(TunMsg::Progress { stage, message });
+                    if last_progress.as_ref() != Some(&(stage.clone(), message.clone())) {
+                        last_progress = Some((stage.clone(), message.clone()));
+                        tx.send(TunMsg::Progress { stage, message });
+                    }
                 }
                 HelperOutcome::Error { stage, detail } => {
-                    let _ = tx.send(TunMsg::PollLost {
+                    tx.send(TunMsg::PollLost {
                         stage,
                         detail,
                         helper_missing: false,
@@ -1675,7 +2065,7 @@ fn tun_poll_loop(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) 
                     return;
                 }
                 HelperOutcome::Disconnected { stage, message } => {
-                    let _ = tx.send(TunMsg::PollLost {
+                    tx.send(TunMsg::PollLost {
                         stage,
                         detail: if message.trim().is_empty() {
                             "core TUN berhenti (helper melaporkan disconnected)".into()
@@ -1687,21 +2077,21 @@ fn tun_poll_loop(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) 
                     return;
                 }
                 HelperOutcome::CleanupFailed { detail } => {
-                    let _ = tx.send(TunMsg::CleanupFailed { detail });
+                    tx.send(TunMsg::CleanupFailed { detail });
                     return;
                 }
             },
             Err(e) => {
                 failures += 1;
                 if failures >= 3 {
-                    let _ = tx.send(TunMsg::PollLost {
+                    tx.send(TunMsg::PollLost {
                         stage: e.stage().to_string(),
                         detail: e.user_message(),
                         helper_missing: e.is_missing(),
                     });
                     return;
                 }
-                let _ = tx.send(TunMsg::Progress {
+                tx.send(TunMsg::Progress {
                     stage: "helper".into(),
                     message: format!(
                         "cek status helper gagal ({failures}/3): {}",
@@ -1716,7 +2106,7 @@ fn tun_poll_loop(client: &HelperClient, tx: &Sender<TunMsg>, stop: &AtomicBool) 
 /// Worker stop: stop_tun lalu konfirmasi cleanup. Stop yang tidak
 /// terkonfirmasi bersih dilaporkan sebagai CleanupFailed, bukan
 /// Disconnected palsu.
-fn tun_stop_worker(tx: Sender<TunMsg>) {
+fn tun_stop_worker(tx: WakeTx<TunMsg>) {
     let client = HelperClient::from_env();
     let msg = match client.stop_tun() {
         Ok(resp) => match map_helper_state(&resp) {
@@ -1738,7 +2128,7 @@ fn tun_stop_worker(tx: Sender<TunMsg>) {
             },
         },
     };
-    let _ = tx.send(msg);
+    tx.send(msg);
 }
 
 fn tun_wait_stopped(client: &HelperClient) -> TunMsg {
@@ -1769,9 +2159,76 @@ fn tun_wait_stopped(client: &HelperClient) -> TunMsg {
     }
 }
 
+/// Baca counter byte interface TUN dari sysfs (F23). None bila
+/// interface belum ada / counter tidak terbaca.
+fn read_tun_traffic_sample() -> Option<TrafficSample> {
+    let rx: u64 = std::fs::read_to_string("/sys/class/net/usque0/statistics/rx_bytes")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let tx: u64 = std::fs::read_to_string("/sys/class/net/usque0/statistics/tx_bytes")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(TrafficSample {
+        rx_bytes: rx,
+        tx_bytes: tx,
+        at_ms: now_unix_ms(),
+    })
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Gambar sparkline laju (unduh hijau, unggah biru) dengan Painter.
+fn draw_sparkline(ui: &mut egui::Ui, history: &RateHistory) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(420.0), 48.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let max = history.max_bps();
+    let draw_series = |values: &[f64], color: egui::Color32| {
+        if values.len() < 2 {
+            return;
+        }
+        let points: Vec<egui::Pos2> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let x = rect.left() + (i as f32 / (values.len() - 1) as f32) * rect.width();
+                let y = rect.bottom() - ((*v / max) as f32) * (rect.height() - 4.0) - 2.0;
+                egui::pos2(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5_f32, color)));
+    };
+    draw_series(history.down(), egui::Color32::from_rgb(46, 204, 113));
+    draw_series(history.up(), egui::Color32::from_rgb(52, 152, 219));
+}
+
 fn attempt_passes(attempt: &usque_logic::Attempt, local_port: u16) -> Result<bool, String> {
     let args = build_attempt_socks_args(attempt, local_port);
-    let (mut proc, rx) = CoreProc::spawn(&paths::core_binary(), &paths::warp_config_path(), &args)?;
+    // Thread diagnosa sinkron menunggu receiver-nya sendiri;
+    // wake GUI dilakukan pengirim DiagMsg, bukan core percobaan.
+    let (mut proc, rx) = CoreProc::spawn(
+        &paths::core_binary(),
+        &paths::warp_config_path(),
+        &args,
+        None,
+    )?;
     // Core connect secara lazy: tanpa outbound activity tunnel tidak
     // pernah terbentuk dan event connected tidak pernah datang. Cek
     // trace lewat SOCKS percobaan ini adalah pemicunya; lulus hanya
@@ -1818,6 +2275,9 @@ fn set_config_permissions() {}
 
 impl eframe::App for UsqueApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
         if !self.startup_synced {
             self.startup_synced = true;
             if let Some(tray) = &self.tray {
@@ -1835,22 +2295,47 @@ impl eframe::App for UsqueApp {
             }
         }
         self.poll_channels(ctx);
+        self.poll_traffic();
         self.handle_tray(ctx);
-        // Frame berkala agar perintah tray + status tetap diproses
-        // saat jendela tersembunyi di tray.
-        ctx.request_repaint_after(Duration::from_millis(500));
+        // Tick berkala hanya saat jendela terlihat dan ada pekerjaan
+        // polling tampilan (trafik/latensi/status). Saat tersembunyi
+        // GUI murni event-driven (temuan m4).
+        let work_pending = self.tun_tx.is_some()
+            || self.core.is_some()
+            || self.register_rx.is_some()
+            || self.diag_rx.is_some()
+            || self.wizard_install_rx.is_some()
+            || self.uninstall_rx.is_some()
+            || self.quit_pending
+            || self.uninstall_pending
+            || matches!(
+                self.state,
+                usque_logic::State::Connecting { .. }
+                    | usque_logic::State::Connected { .. }
+                    | usque_logic::State::Disconnecting
+            );
+        if should_tick_periodic(self.window_hidden, work_pending) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         if self.wizard_active {
             egui::CentralPanel::default().show(ctx, |ui| {
-                if let Some(notice) = self.notice.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(notice);
-                        if ui.button("Tutup").clicked() {
-                            self.notice = None;
-                        }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Konten wizard dibatasi lebar maksimum dan
+                        // di-center: tidak terpotong, tidak melar
+                        // aneh di jendela lebar (temuan m4).
+                        let width = ui.available_width().min(680.0);
+                        let pad = ((ui.available_width() - width) / 2.0).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            ui.vertical(|ui| {
+                                ui.set_max_width(width);
+                                self.ui_notices(ui);
+                                self.ui_wizard(ui);
+                            });
+                        });
                     });
-                    ui.separator();
-                }
-                self.ui_wizard(ui);
             });
             return;
         }
@@ -1869,27 +2354,51 @@ impl eframe::App for UsqueApp {
                 ui.label(self.state.label_id());
             });
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(notice) = self.notice.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(notice);
-                    if ui.button("Tutup").clicked() {
-                        self.notice = None;
-                    }
+            self.ui_notices(ui);
+            // Semua layar bisa di-scroll vertikal bila isi melebihi
+            // jendela (temuan m4: teks/tombol terpotong).
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.screen {
+                    Screen::Home => self.ui_home(ui),
+                    Screen::Proxy => self.ui_proxy(ui),
+                    Screen::Settings => self.ui_settings(ui),
+                    Screen::Diagnostics => self.ui_diagnostics(ui),
+                    Screen::About => self.ui_about(ui),
                 });
-                ui.separator();
-            }
-            match self.screen {
-                Screen::Home => self.ui_home(ui),
-                Screen::Proxy => self.ui_proxy(ui),
-                Screen::Settings => self.ui_settings(ui),
-                Screen::Diagnostics => self.ui_diagnostics(ui),
-                Screen::About => self.ui_about(ui),
-            }
         });
     }
 }
 
 impl UsqueApp {
+    /// Banner notice + pemberitahuan lisensi kuning (temuan m4).
+    /// Teks membungkus (tidak terpotong) di semua lebar jendela.
+    fn ui_notices(&mut self, ui: &mut egui::Ui) {
+        if let Some(notice) = self.notice.clone() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(notice);
+                if ui.button("Tutup").clicked() {
+                    self.notice = None;
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(ln) = self.license_notice.clone() {
+            egui::Frame::group(ui.style())
+                .fill(egui::Color32::from_rgb(120, 95, 20))
+                .show(ui, |ui| {
+                    ui.strong(ln.title);
+                    ui.label(ln.body);
+                    if ui.button("Tutup").clicked() {
+                        // Kegagalan identik tidak dimunculkan lagi sesi ini.
+                        self.license_dismissed.insert(format!("{:?}", ln.kind));
+                        self.license_notice = None;
+                    }
+                });
+            ui.add_space(6.0);
+        }
+    }
+
     /// Wizard first-run (F21): empat langkah Register → Mode &
     /// Helper → Pengaturan → Tes. Keputusan boleh-lanjut murni dari
     /// usque_logic::wizard::can_advance atas fakta saat ini.
@@ -1914,7 +2423,7 @@ impl UsqueApp {
         if let Some(next) = self.wizard_step.next_label_id() {
             ui.label(format!("Berikutnya: {next}"));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for step in WizardStep::order() {
                 let current = step == self.wizard_step;
                 let done = step.number() < self.wizard_step.number();
@@ -1995,7 +2504,7 @@ impl UsqueApp {
             .max_height(140.0)
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for line in self.log.iter().rev().take(30).rev() {
+                for line in self.log.iter().rev().take(30).rev().map(|e| e.render()) {
                     ui.label(line);
                 }
             });
@@ -2303,7 +2812,7 @@ impl UsqueApp {
                     .iter()
                     .rev()
                 {
-                    ui.monospace(*line);
+                    ui.monospace(line.render());
                 }
             }
             if self.settings.winner.is_some() && self.settings.transport == Transport::Auto {
@@ -2457,7 +2966,7 @@ impl UsqueApp {
                 t.colo.as_deref().unwrap_or("?")
             ));
         }
-        ui.label("Traffic: belum diukur di M1 (counter menyusul bersama status core).");
+        self.ui_traffic(ui);
         if self.active_mode() == Mode::Proxy {
             ui.label(format!(
                 "Proxy lokal: {} 127.0.0.1:{}",
@@ -2479,6 +2988,60 @@ impl UsqueApp {
                         "Mode TUN berjalan lewat helper (polkit): route + DNS per-link \
                          dengan cleanup terjamin.",
                     );
+                }
+            }
+        }
+    }
+
+    /// Indikator trafik (F23) di Beranda saat terhubung.
+    fn ui_traffic(&mut self, ui: &mut egui::Ui) {
+        if !matches!(self.state, usque_logic::State::Connected { .. }) {
+            return;
+        }
+        ui.separator();
+        ui.strong("Trafik");
+        match self.active_mode() {
+            Mode::Tun => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Unduh {} · Unggah {}",
+                        format_rate(self.traffic_rate.down_bps),
+                        format_rate(self.traffic_rate.up_bps)
+                    ));
+                });
+                if let (Some(start), Some(now)) = (self.traffic_start, self.traffic_prev) {
+                    let (down, up) = session_total(&start, &now);
+                    ui.label(format!(
+                        "Total sesi: unduh {} · unggah {}",
+                        format_bytes(down),
+                        format_bytes(up)
+                    ));
+                }
+                draw_sparkline(ui, &self.traffic_history);
+                ui.label("Hijau: unduh · Biru: unggah (60 detik terakhir)");
+            }
+            Mode::Proxy => {
+                ui.label(
+                    "Trafik per-byte tidak tersedia di mode proxy (core tidak                      menyediakan counter). Indikasi aktivitas dari cek trace berkala:",
+                );
+                match (&self.trace, self.trace_latency_ms) {
+                    (Some(t), Some(ms)) => {
+                        ui.label(format!(
+                            "Trace terakhir: warp aktif, egress {} ({}) · latensi {ms} ms",
+                            t.ip.as_deref().unwrap_or("?"),
+                            t.loc.as_deref().unwrap_or("?")
+                        ));
+                    }
+                    (Some(t), None) => {
+                        ui.label(format!(
+                            "Trace terakhir: warp aktif, egress {} ({})",
+                            t.ip.as_deref().unwrap_or("?"),
+                            t.loc.as_deref().unwrap_or("?")
+                        ));
+                    }
+                    _ => {
+                        ui.label("Menunggu cek trace pertama…");
+                    }
                 }
             }
         }
@@ -2625,6 +3188,49 @@ impl UsqueApp {
                 Err(e) => self.notice = Some(e),
             }
         }
+        ui.separator();
+        self.ui_uninstall(ui);
+    }
+
+    /// Uninstall bersih dari GUI (F22): konfirmasi dua langkah,
+    /// pilihan hapus config terpisah (bawaan tidak).
+    fn ui_uninstall(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Uninstall");
+        if let Some(done) = self.uninstall_done.clone() {
+            ui.label(done);
+            if ui.button("Keluar").clicked() {
+                self.allow_close = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if self.uninstall_rx.is_some() || self.uninstall_pending {
+            ui.label("Uninstall berjalan… setujui prompt password admin bila muncul.");
+            return;
+        }
+        if !self.uninstall_confirm {
+            ui.label(
+                "Mencopot helper TUN dan semua yang terpasang persisten di sistem, \
+                 bukan hanya menghapus folder paket.",
+            );
+            if ui.button("Uninstall Usque").clicked() {
+                self.uninstall_confirm = true;
+            }
+            return;
+        }
+        ui.label(uninstall_confirmation_text(self.uninstall_delete_config));
+        ui.checkbox(
+            &mut self.uninstall_delete_config,
+            "Hapus juga config & akun WARP tersimpan",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Ya, uninstall").clicked() {
+                self.start_uninstall();
+            }
+            if ui.button("Batal").clicked() {
+                self.uninstall_confirm = false;
+            }
+        });
     }
 
     fn ui_diagnostics(&mut self, ui: &mut egui::Ui) {
@@ -2643,13 +3249,79 @@ impl UsqueApp {
              kombinasi pertama yang lulus sebagai winner.",
         );
         ui.separator();
+        // Filter level (F24): release menyembunyikan Debug secara
+        // bawaan agar log jaringan tidak tenggelam log UI.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Level:");
+            let mut changed = false;
+            changed |= ui.checkbox(&mut self.log_filter.error, "Error").changed();
+            changed |= ui
+                .checkbox(&mut self.log_filter.warning, "Warning")
+                .changed();
+            changed |= ui.checkbox(&mut self.log_filter.info, "Info").changed();
+            changed |= ui.checkbox(&mut self.log_filter.debug, "Debug").changed();
+            if changed {
+                self.diag_log_dirty = true;
+            }
+            ui.checkbox(&mut self.diag_autoscroll, "Gulir otomatis ke bawah");
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Salin semua").clicked() {
+                ui.ctx().copy_text(self.diag_log_text.clone());
+                self.notice = Some("Log tersalin ke clipboard.".into());
+            }
+            if ui.button("Ekspor log").clicked() {
+                self.export_log();
+            }
+        });
+        if self.diag_log_dirty {
+            self.diag_log_text = render_filtered(&self.log, &self.log_filter);
+            self.diag_log_dirty = false;
+        }
+        // TextEdit multiline read-only: seleksi drag mengikuti
+        // scroll, select-all mengambil seluruh log (temuan m4).
+        let height = (ui.available_height() - 8.0).max(160.0);
         egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
+            .stick_to_bottom(self.diag_autoscroll)
+            .max_height(height)
             .show(ui, |ui| {
-                for line in &self.log {
-                    ui.monospace(line);
+                let mut text = self.diag_log_text.clone();
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(24),
+                );
+                if text != self.diag_log_text {
+                    // Read-only: abaikan suntingan pengguna.
+                    self.diag_log_dirty = true;
                 }
             });
+    }
+
+    /// Ekspor log terfilter ke file teks (redaksi sudah berlaku di
+    /// setiap baris sejak push_log). Tujuan: ~/Downloads bila ada,
+    /// selain itu home. Path hasil ditampilkan.
+    fn export_log(&mut self) {
+        let text = render_filtered(&self.log, &self.log_filter);
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let dir = home
+            .as_ref()
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or(home)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let path = dir.join(format!("usque-log-{}.txt", now_unix()));
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.notice = Some(format!("Log diekspor ke {}", path.display()));
+                self.push_log(format!("log diekspor ke {}", path.display()));
+            }
+            Err(e) => {
+                self.push_log_error(format!("ekspor log gagal: {e}"));
+                self.notice = Some(format!("Ekspor log gagal: {e}"));
+            }
+        }
     }
 
     fn ui_about(&mut self, ui: &mut egui::Ui) {
@@ -2932,13 +3604,13 @@ mod tray_window_tests {
         assert!(app
             .log
             .iter()
-            .any(|l| l.contains("disembunyikan ke tray (minimize+hide)")));
+            .any(|l| l.text.contains("disembunyikan ke tray (minimize+hide)")));
         app.show_window(&ctx);
         assert!(!app.window_hidden);
         assert!(app
             .log
             .iter()
-            .any(|l| l.contains("ditampilkan lagi dari tray")));
+            .any(|l| l.text.contains("ditampilkan lagi dari tray")));
     }
 
     #[test]
@@ -2948,16 +3620,23 @@ mod tray_window_tests {
             backend: WindowBackend::X11,
             force_x11_env: true,
         });
-        assert!(app.log.iter().any(|l| l.contains("backend XWayland")));
+        assert!(app.log.iter().any(|l| l.text.contains("backend XWayland")));
         app.hide_window(&ctx);
         assert!(app.window_hidden);
         // Di mesin tes tanpa X11, unmap langsung gagal dan fallback
         // Visible(false) yang tercatat; di mesin X11 tercatat unmap
         // langsung. Keduanya bukti jalur X11 dipilih.
         assert!(app.log.iter().any(|l| {
-            l.contains("disembunyikan ke tray (unmap X11 langsung")
-                || l.contains("disembunyikan ke tray (Visible(false) fallback")
+            l.text.contains("disembunyikan ke tray (unmap X11 langsung")
+                || l.text
+                    .contains("disembunyikan ke tray (Visible(false) fallback")
         }));
+        // Log X/hide adalah Debug (F24): tersembunyi di filter release.
+        assert!(app
+            .log
+            .iter()
+            .filter(|l| l.text.contains("disembunyikan ke tray"))
+            .all(|l| l.level == LogLevel::Debug));
         app.show_window(&ctx);
         assert!(!app.window_hidden);
     }

@@ -156,6 +156,18 @@ pub fn restore_plan(backend: WindowBackend) -> RestorePlan {
     }
 }
 
+/// Apakah frame berkala (`request_repaint_after`) boleh dijadwalkan.
+/// Saat jendela tersembunyi di tray, repaint berkala membuat
+/// eframe me-swap buffer tiap frame dan XWayland/KWin me-remap
+/// permukaan sesudah unmap x11rb — jendela muncul lagi (temuan m4).
+/// Saat tersembunyi GUI murni event-driven: thread pekerja dan
+/// callback tray membangunkan frame lewat `request_repaint`.
+/// Saat terlihat, tick berkala hanya untuk pekerjaan yang memang
+/// butuh polling tampilan (sesi TUN aktif, indikator trafik).
+pub fn should_tick_periodic(window_hidden: bool, work_pending: bool) -> bool {
+    !window_hidden && work_pending
+}
+
 /// Yang terjadi saat menu tray "Putuskan" dipilih.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectAction {
@@ -333,6 +345,16 @@ mod tests {
             on_tray_disconnect(&State::Disconnecting),
             DisconnectAction::Noop
         );
+    }
+
+    #[test]
+    fn periodic_tick_never_runs_while_hidden() {
+        // Temuan m4: repaint berkala saat tersembunyi me-remap
+        // jendela XWayland sesudah unmap.
+        assert!(!should_tick_periodic(true, true));
+        assert!(!should_tick_periodic(true, false));
+        assert!(should_tick_periodic(false, true));
+        assert!(!should_tick_periodic(false, false));
     }
 
     #[test]

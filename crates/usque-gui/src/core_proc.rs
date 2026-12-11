@@ -4,11 +4,41 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 pub enum CoreMsg {
     Line(String),
     Exited,
+}
+
+/// Sender channel yang membangunkan event loop egui sesudah kirim:
+/// saat jendela tersembunyi di tray tidak ada repaint berkala,
+/// jadi thread pekerja wajib membangunkan frame sendiri (temuan m4).
+pub struct WakeTx<T> {
+    tx: Sender<T>,
+    ctx: Option<eframe::egui::Context>,
+}
+
+impl<T> Clone for WakeTx<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            ctx: self.ctx.clone(),
+        }
+    }
+}
+
+impl<T> WakeTx<T> {
+    pub fn new(tx: Sender<T>, ctx: Option<eframe::egui::Context>) -> Self {
+        Self { tx, ctx }
+    }
+
+    pub fn send(&self, msg: T) {
+        let _ = self.tx.send(msg);
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
 }
 
 pub struct CoreProc {
@@ -20,6 +50,7 @@ impl CoreProc {
         binary: &PathBuf,
         config_path: &PathBuf,
         args: &[String],
+        ctx: Option<eframe::egui::Context>,
     ) -> Result<(CoreProc, Receiver<CoreMsg>), String> {
         let mut child = Command::new(binary)
             .arg("-c")
@@ -30,6 +61,7 @@ impl CoreProc {
             .spawn()
             .map_err(|e| format!("gagal menjalankan core {}: {e}", binary.display()))?;
         let (tx, rx) = mpsc::channel::<CoreMsg>();
+        let tx = WakeTx::new(tx, ctx);
         if let Some(stdout) = child.stdout.take() {
             let tx2 = tx.clone();
             std::thread::spawn(move || {
@@ -37,12 +69,12 @@ impl CoreProc {
                 for line in reader.lines() {
                     match line {
                         Ok(l) => {
-                            let _ = tx2.send(CoreMsg::Line(l));
+                            tx2.send(CoreMsg::Line(l));
                         }
                         Err(_) => break,
                     }
                 }
-                let _ = tx2.send(CoreMsg::Exited);
+                tx2.send(CoreMsg::Exited);
             });
         }
         if let Some(stderr) = child.stderr.take() {
@@ -51,7 +83,7 @@ impl CoreProc {
                 for line in reader.lines() {
                     match line {
                         Ok(l) => {
-                            let _ = tx.send(CoreMsg::Line(l));
+                            tx.send(CoreMsg::Line(l));
                         }
                         Err(_) => break,
                     }
@@ -79,8 +111,10 @@ pub fn run_once(
     binary: PathBuf,
     config_path: PathBuf,
     args: Vec<String>,
+    ctx: Option<eframe::egui::Context>,
 ) -> Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel();
+    let tx = WakeTx::new(tx, ctx);
     std::thread::spawn(move || {
         let result = Command::new(&binary)
             .arg("-c")
@@ -112,7 +146,7 @@ pub fn run_once(
                     Err(text.trim().to_string())
                 }
             });
-        let _ = tx.send(result);
+        tx.send(result);
     });
     rx
 }
