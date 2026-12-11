@@ -1,6 +1,7 @@
 mod app;
 mod core_proc;
 mod helper_client;
+mod install_staging;
 mod paths;
 mod system_proxy;
 mod trace_client;

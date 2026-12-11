@@ -80,6 +80,178 @@ pub fn handler_exec_path(appimage_env: Option<&str>, current_exe: &Path) -> Path
     current_exe.to_path_buf()
 }
 
+/// Root staging payload install: direktori reguler di luar mount
+/// AppImage agar proses root pkexec bisa membacanya. Mount FUSE
+/// AppImage privat untuk user pemasang (tanpa allow_other), jadi
+/// bash root gagal membuka skrip di /tmp/.mount* (exit 126
+/// Permission denied, bukti lapangan 0.1.1).
+pub fn staging_root(cache_home: Option<&Path>, home: &Path) -> PathBuf {
+    let base = match cache_home {
+        Some(c) if c.is_absolute() => c.to_path_buf(),
+        _ => home.join(".cache"),
+    };
+    base.join("usque-gui").join("install-staging")
+}
+
+/// Satu file payload staging: sumber absolut, tujuan relatif root
+/// staging, dan apakah file harus executable (skrip + binary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingFile {
+    pub src: PathBuf,
+    pub dst_rel: PathBuf,
+    pub executable: bool,
+}
+
+/// File packaging wajib skrip install (relatif root paket).
+const STAGING_PACKAGING_REQUIRED: &[&str] = &[
+    "packaging/systemd/usque-helper.service",
+    "packaging/polkit/id.bluehat.usque-gui.helper.policy",
+    "packaging/polkit/49-usque-gui.rules.in",
+    "packaging/desktop/usque-gui-zt.desktop.in",
+    "packaging/desktop/usque-gui.desktop",
+    "packaging/icons/usque-gui.svg",
+];
+
+/// Ikon PNG opsional (skrip install memasangnya bila ada).
+const STAGING_ICON_PNGS: &[&str] = &[
+    "packaging/icons/usque-gui-256.png",
+    "packaging/icons/usque-gui-128.png",
+    "packaging/icons/usque-gui-64.png",
+    "packaging/icons/usque-gui-48.png",
+    "packaging/icons/usque-gui-32.png",
+];
+
+/// Rencana staging install: meniru layout repo (scripts/ dan
+/// packaging/ sejajar, dist/ sejajar) agar REPO_ROOT skrip
+/// (dirname/..) menemukan packaging. Sumber hilang = Err jelas
+/// sebelum pkexec dijalankan.
+pub fn staging_plan_install(
+    package_root: &Path,
+    artifact_dir: &Path,
+    gui_exe: &Path,
+    exists: &impl Fn(&Path) -> bool,
+) -> Result<Vec<StagingFile>, String> {
+    let mut missing: Vec<String> = Vec::new();
+    let mut plan: Vec<StagingFile> = Vec::new();
+    fn require(
+        plan: &mut Vec<StagingFile>,
+        missing: &mut Vec<String>,
+        src: PathBuf,
+        dst_rel: &str,
+        executable: bool,
+        exists: &impl Fn(&Path) -> bool,
+    ) {
+        if exists(&src) {
+            plan.push(StagingFile {
+                src,
+                dst_rel: PathBuf::from(dst_rel),
+                executable,
+            });
+        } else {
+            missing.push(src.display().to_string());
+        }
+    }
+    for name in ["install-helper-dev.sh", "uninstall-helper-dev.sh"] {
+        require(
+            &mut plan,
+            &mut missing,
+            package_root.join("scripts").join(name),
+            &format!("scripts/{name}"),
+            true,
+            exists,
+        );
+    }
+    for rel in STAGING_PACKAGING_REQUIRED {
+        require(
+            &mut plan,
+            &mut missing,
+            package_root.join(rel),
+            rel,
+            false,
+            exists,
+        );
+    }
+    for rel in STAGING_ICON_PNGS {
+        let src = package_root.join(rel);
+        if exists(&src) {
+            plan.push(StagingFile {
+                src,
+                dst_rel: PathBuf::from(rel),
+                executable: false,
+            });
+        }
+    }
+    require(
+        &mut plan,
+        &mut missing,
+        gui_exe.to_path_buf(),
+        "dist/usque-gui",
+        true,
+        exists,
+    );
+    require(
+        &mut plan,
+        &mut missing,
+        artifact_dir.join("usque-helper"),
+        "dist/usque-helper",
+        true,
+        exists,
+    );
+    let core_src = ["usque-core", "usque-core-dev", "usque"]
+        .iter()
+        .map(|n| artifact_dir.join(n))
+        .find(|p| exists(p));
+    match core_src {
+        Some(src) => plan.push(StagingFile {
+            src,
+            dst_rel: PathBuf::from("dist/usque-core"),
+            executable: true,
+        }),
+        None => missing.push(format!(
+            "{}/usque-core (atau usque-core-dev/usque)",
+            artifact_dir.display()
+        )),
+    }
+    if missing.is_empty() {
+        Ok(plan)
+    } else {
+        Err(format!(
+            "payload install tidak lengkap, file hilang: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Rencana staging uninstall: skrip uninstall saja (skrip tidak
+/// membaca packaging/artifact; artifact yang hilang tidak boleh
+/// memblokir uninstall).
+pub fn staging_plan_uninstall(
+    package_root: &Path,
+    exists: &impl Fn(&Path) -> bool,
+) -> Result<Vec<StagingFile>, String> {
+    let src = package_root.join("scripts/uninstall-helper-dev.sh");
+    if exists(&src) {
+        Ok(vec![StagingFile {
+            src,
+            dst_rel: PathBuf::from("scripts/uninstall-helper-dev.sh"),
+            executable: true,
+        }])
+    } else {
+        Err(format!(
+            "payload uninstall tidak lengkap, file hilang: {}",
+            src.display()
+        ))
+    }
+}
+
+/// Root paket dari path skrip yang ditemukan discovery:
+/// <root>/scripts/<nama>. Path kandidat boleh memuat `..`
+/// (mis. usr/bin/../share/usque-gui/scripts); pemanggil
+/// mengkanonikalisasi dulu bila perlu.
+pub fn package_root_from_script(script: &Path) -> Option<PathBuf> {
+    script.parent()?.parent().map(|p| p.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +377,93 @@ mod tests {
             &exists
         )
         .is_none());
+    }
+
+    #[test]
+    fn staging_plan_appimage_layout() {
+        // Layout AppImage: root paket usr/share/usque-gui, artifact
+        // usr/lib/usque-gui, GUI usr/bin/usque-gui.
+        let root = Path::new("/tmp/.mountX/usr/share/usque-gui");
+        let artifact = Path::new("/tmp/.mountX/usr/lib/usque-gui");
+        let gui = Path::new("/tmp/.mountX/usr/bin/usque-gui");
+        let mut files: HashSet<PathBuf> = [
+            root.join("scripts/install-helper-dev.sh"),
+            root.join("scripts/uninstall-helper-dev.sh"),
+            artifact.join("usque-helper"),
+            artifact.join("usque-core"),
+            gui.to_path_buf(),
+        ]
+        .into_iter()
+        .collect();
+        for rel in STAGING_PACKAGING_REQUIRED {
+            files.insert(root.join(rel));
+        }
+        files.insert(root.join("packaging/icons/usque-gui-256.png"));
+        let exists = exists_in(files);
+        let plan = staging_plan_install(root, artifact, gui, &exists).expect("plan lengkap");
+        let dsts: Vec<String> = plan
+            .iter()
+            .map(|f| f.dst_rel.display().to_string())
+            .collect();
+        assert!(dsts.contains(&"scripts/install-helper-dev.sh".to_string()));
+        assert!(dsts.contains(&"packaging/systemd/usque-helper.service".to_string()));
+        assert!(dsts.contains(&"dist/usque-gui".to_string()));
+        assert!(dsts.contains(&"dist/usque-helper".to_string()));
+        assert!(dsts.contains(&"dist/usque-core".to_string()));
+        // PNG opsional yang ada ikut; yang tidak ada dilewati.
+        assert!(dsts.contains(&"packaging/icons/usque-gui-256.png".to_string()));
+        assert!(!dsts.contains(&"packaging/icons/usque-gui-32.png".to_string()));
+        // Skrip + binary executable, packaging tidak.
+        for f in &plan {
+            let rel = f.dst_rel.display().to_string();
+            let expect_exec = rel.starts_with("scripts/") || rel.starts_with("dist/");
+            assert_eq!(f.executable, expect_exec, "{rel}");
+        }
+        // GUI diambil dari exe berjalan, bukan dari artifact dir.
+        let gui_file = plan
+            .iter()
+            .find(|f| f.dst_rel == Path::new("dist/usque-gui"))
+            .expect("gui di plan");
+        assert_eq!(gui_file.src, gui);
+    }
+
+    #[test]
+    fn staging_plan_missing_source_is_clear_error() {
+        let root = Path::new("/tmp/.mountX/usr/share/usque-gui");
+        let exists = exists_in(HashSet::new());
+        let err = staging_plan_install(
+            root,
+            Path::new("/tmp/.mountX/usr/lib/usque-gui"),
+            Path::new("/tmp/.mountX/usr/bin/usque-gui"),
+            &exists,
+        )
+        .expect_err("sumber hilang harus Err");
+        assert!(err.contains("install-helper-dev.sh"), "{err}");
+        assert!(err.contains("usque-helper"), "{err}");
+        let err = staging_plan_uninstall(root, &exists).expect_err("uninstall hilang Err");
+        assert!(err.contains("uninstall-helper-dev.sh"), "{err}");
+    }
+
+    #[test]
+    fn staging_root_and_package_root() {
+        assert_eq!(
+            staging_root(Some(Path::new("/home/u/.cache")), Path::new("/home/u")),
+            PathBuf::from("/home/u/.cache/usque-gui/install-staging")
+        );
+        assert_eq!(
+            staging_root(None, Path::new("/home/u")),
+            PathBuf::from("/home/u/.cache/usque-gui/install-staging")
+        );
+        assert_eq!(
+            staging_root(Some(Path::new("relatif")), Path::new("/home/u")),
+            PathBuf::from("/home/u/.cache/usque-gui/install-staging")
+        );
+        assert_eq!(
+            package_root_from_script(Path::new(
+                "/tmp/.mountX/usr/share/usque-gui/scripts/install-helper-dev.sh"
+            )),
+            Some(PathBuf::from("/tmp/.mountX/usr/share/usque-gui"))
+        );
     }
 
     #[test]

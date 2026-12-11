@@ -1344,12 +1344,33 @@ impl UsqueApp {
             dist.display()
         ));
         std::thread::spawn(move || {
+            // Stage payload ke direktori reguler di luar mount
+            // AppImage: mount FUSE privat user, root pkexec tidak
+            // bisa membaca skrip di /tmp/.mount* (exit 126).
+            let staging = match crate::install_staging::stage_install_payload(&script, &dist) {
+                Ok(root) => {
+                    tx.send(WizardInstallMsg::Log(format!(
+                        "payload install di-stage ke {}",
+                        root.display()
+                    )));
+                    root
+                }
+                Err(e) => {
+                    tx.send(WizardInstallMsg::Done(Err(format!(
+                        "staging payload install gagal: {e}"
+                    ))));
+                    return;
+                }
+            };
+            let staged_script = staging.join("scripts/install-helper-dev.sh");
+            let staged_dist = staging.join("dist");
             let out = std::process::Command::new("pkexec")
                 .arg("bash")
-                .arg(&script)
+                .arg(&staged_script)
                 .arg("--yes")
-                .arg(&dist)
+                .arg(&staged_dist)
                 .output();
+            crate::install_staging::cleanup_staging(&staging);
             match out {
                 Ok(o) => {
                     let text = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -2279,11 +2300,30 @@ impl UsqueApp {
             script.display()
         ));
         std::thread::spawn(move || {
+            // Stage skrip uninstall ke direktori reguler di luar
+            // mount AppImage agar root pkexec bisa membacanya.
+            let staging = match crate::install_staging::stage_uninstall_payload(&script) {
+                Ok(root) => {
+                    tx.send(WizardInstallMsg::Log(format!(
+                        "payload uninstall di-stage ke {}",
+                        root.display()
+                    )));
+                    root
+                }
+                Err(e) => {
+                    tx.send(WizardInstallMsg::Done(Err(format!(
+                        "staging payload uninstall gagal: {e}"
+                    ))));
+                    return;
+                }
+            };
+            let staged_script = staging.join("scripts/uninstall-helper-dev.sh");
             let out = std::process::Command::new("pkexec")
                 .arg("bash")
-                .arg(&script)
+                .arg(&staged_script)
                 .arg("--yes")
                 .output();
+            crate::install_staging::cleanup_staging(&staging);
             match out {
                 Ok(o) => {
                     let text = String::from_utf8_lossy(&o.stdout).into_owned();

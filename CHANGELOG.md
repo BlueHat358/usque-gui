@@ -5,6 +5,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-11
+
+### Fixed
+
+- Helper install from the AppImage failed with exit 126
+  ("Permission denied") after the password prompt: the AppImage
+  FUSE mount under `/tmp/.mount*` is private to the mounting
+  user, so the root `pkexec` process could not read the install
+  script or artifacts inside it. The GUI now stages the install
+  payload (scripts, packaging files, and the GUI/helper/core
+  binaries) into a regular user cache directory
+  (`~/.cache/usque-gui/install-staging`, world-readable modes,
+  atomic copies with size verification) and runs `pkexec`
+  against the staged copy, for every package layout. The
+  staging directory is removed after install/uninstall
+  finishes, and a staging failure is reported before any
+  password prompt.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added
