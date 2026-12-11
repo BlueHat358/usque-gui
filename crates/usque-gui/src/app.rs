@@ -2341,6 +2341,12 @@ impl UsqueApp {
         }
     }
 
+    /// Layar utama perlu menawarkan install helper bila mode TUN dipilih,
+    /// tidak ada sesi aktif, dan socket helper belum ada.
+    fn tun_needs_helper_install(mode: Mode, session_active: bool, socket_exists: bool) -> bool {
+        mode == Mode::Tun && !session_active && !socket_exists
+    }
+
     fn ui_home(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
             ui.heading(self.state.label_id());
@@ -2360,6 +2366,36 @@ impl UsqueApp {
                 });
             });
             ui.add_space(12.0);
+            // TUN tanpa helper (mis. user memilih Proxy di wizard lalu
+            // beralih ke TUN): tawarkan install pkexec yang sama dengan
+            // wizard, bukan jalan buntu ke skrip manual.
+            if Self::tun_needs_helper_install(
+                self.mode,
+                session_active,
+                crate::helper_client::default_socket_path().exists(),
+            ) {
+                if self.wizard_install_rx.is_some() {
+                    ui.label("Memasang helper… setujui prompt password admin bila muncul.");
+                } else if Self::wizard_install_paths().is_some() {
+                    ui.label(
+                        "Mode TUN butuh helper root sekali install. Password admin \
+                         diminta sekali; sesudahnya connect/stop TUN tanpa prompt.",
+                    );
+                    if ui.button("Pasang helper TUN").clicked() {
+                        self.wizard_install_helper();
+                    }
+                } else {
+                    let cmd = "sudo bash scripts/install-helper-dev.sh ./dist";
+                    ui.label("Skrip install tidak ditemukan di paket ini. Jalankan manual dari folder paket:");
+                    ui.horizontal(|ui| {
+                        ui.code(cmd);
+                        if ui.button("Salin perintah").clicked() {
+                            ui.ctx().copy_text(cmd.to_string());
+                        }
+                    });
+                }
+                ui.add_space(12.0);
+            }
             match self.state {
                 usque_logic::State::Connected { .. } | usque_logic::State::Connecting { .. } => {
                     if ui
@@ -2867,6 +2903,23 @@ mod tray_window_tests {
         // Di lingkungan tes tidak ada skrip+dist paket yang cocok
         // relatif exe tes/cwd; fungsi harus jujur None, bukan panik.
         let _ = UsqueApp::wizard_install_paths();
+    }
+
+    #[test]
+    fn tun_without_helper_offers_install_on_home() {
+        // TUN dipilih, tidak ada sesi, socket helper belum ada:
+        // layar utama menawarkan install (jalur user Proxy-dulu).
+        assert!(UsqueApp::tun_needs_helper_install(Mode::Tun, false, false));
+        // Socket ada: helper siap, tidak perlu tawaran install.
+        assert!(!UsqueApp::tun_needs_helper_install(Mode::Tun, false, true));
+        // Sesi aktif: jangan ganggu sesi yang berjalan.
+        assert!(!UsqueApp::tun_needs_helper_install(Mode::Tun, true, false));
+        // Mode Proxy tidak butuh helper.
+        assert!(!UsqueApp::tun_needs_helper_install(
+            Mode::Proxy,
+            false,
+            false
+        ));
     }
 
     #[test]

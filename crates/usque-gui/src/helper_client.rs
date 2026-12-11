@@ -25,9 +25,11 @@ const SHORT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Pesan untuk helper yang tidak terinstall/tidak berjalan. Bukan error
-/// mentah OS: pengguna diarahkan ke skrip install dev atau mode Proxy.
+/// mentah OS: pengguna diarahkan ke tombol install di GUI, skrip install
+/// paket, atau mode Proxy.
 pub const HELPER_MISSING_MESSAGE: &str = "Helper TUN belum terinstall atau belum berjalan. \
-    Jalankan scripts/install-helper-dev.sh (lihat docs/M2-TEST.md), atau pakai mode Proxy.";
+    Pasang lewat tombol \"Pasang helper TUN\" di layar utama GUI (password admin sekali), \
+    atau jalankan scripts/install-helper-dev.sh dari folder paket; atau pakai mode Proxy.";
 
 /// Path socket dari nilai env (murni, agar teruji tanpa mutasi env).
 pub fn socket_path_from(env_value: Option<&str>) -> PathBuf {
