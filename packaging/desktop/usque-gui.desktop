@@ -7,6 +7,6 @@ Comment[id]=Klien Cloudflare WARP (MASQUE) dengan profil SNI bug dan dukungan Ze
 Exec=usque-gui
 Icon=usque-gui
 Terminal=false
-Categories=Network;VPN;
+Categories=Network;
 Keywords=WARP;VPN;MASQUE;Zero Trust;Cloudflare;
 StartupWMClass=Usque

@@ -150,7 +150,7 @@ jobs:
 
       - name: Desktop entries + icons valid
         run: |
-          desktop-file-validate packaging/desktop/usque-gui.desktop || { echo "::error::usque-gui.desktop tidak valid"; exit 1; }
+          desktop-file-validate packaging/desktop/usque-gui.desktop > /tmp/dfv.txt 2>&1 || { cat /tmp/dfv.txt | while IFS= read -r line; do echo "::error::$line"; done; echo "::error::usque-gui.desktop tidak valid"; exit 1; }
           sed 's|@USQUE_GUI_EXE@|/usr/bin/usque-gui|g' packaging/desktop/usque-gui-zt.desktop.in > /tmp/usque-gui-zt.desktop
           desktop-file-validate /tmp/usque-gui-zt.desktop || { echo "::error::usque-gui-zt.desktop tidak valid"; exit 1; }
           test -f packaging/icons/usque-gui.svg || { echo "::error::ikon SVG hilang"; exit 1; }
