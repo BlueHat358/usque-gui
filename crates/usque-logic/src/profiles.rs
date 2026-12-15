@@ -69,11 +69,31 @@ pub struct Profile {
     pub settings: Settings,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub accounts: Vec<Account>,
     pub profiles: Vec<Profile>,
     pub active_profile_id: Option<String>,
+    /// F26: watchdog auto-reconnect saat koneksi macet. Pengaturan
+    /// global (bukan per profil), bawaan aktif; store lama tanpa
+    /// field ini terbaca aktif.
+    #[serde(default = "default_auto_reconnect")]
+    pub auto_reconnect: bool,
+}
+
+fn default_auto_reconnect() -> bool {
+    true
+}
+
+impl Default for ProfileStore {
+    fn default() -> Self {
+        ProfileStore {
+            accounts: Vec::new(),
+            profiles: Vec::new(),
+            active_profile_id: None,
+            auto_reconnect: true,
+        }
+    }
 }
 
 /// Rencana ganti profil: langsung berlaku saat terputus; saat sesi
@@ -366,6 +386,7 @@ pub fn migrate_legacy(
         active_profile_id: Some(profile.id.clone()),
         accounts: vec![account],
         profiles: vec![profile],
+        auto_reconnect: true,
     }
 }
 
@@ -510,6 +531,22 @@ mod tests {
         assert_eq!(s.profiles.len(), 1);
         assert_eq!(s.active_profile().unwrap().name, "Profil utama");
         assert_eq!(s.active_account().unwrap().name, "Akun utama");
+    }
+
+    #[test]
+    fn auto_reconnect_defaults_on_for_old_store() {
+        // Store lama tanpa field auto_reconnect terbaca aktif (F26
+        // bawaan aktif); pilihan mati user dipertahankan.
+        let old: ProfileStore =
+            serde_json::from_str(r#"{"accounts":[],"profiles":[],"active_profile_id":null}"#)
+                .unwrap();
+        assert!(old.auto_reconnect);
+        let off: ProfileStore = serde_json::from_str(
+            r#"{"accounts":[],"profiles":[],"active_profile_id":null,"auto_reconnect":false}"#,
+        )
+        .unwrap();
+        assert!(!off.auto_reconnect);
+        assert!(ProfileStore::default().auto_reconnect);
     }
 
     #[test]

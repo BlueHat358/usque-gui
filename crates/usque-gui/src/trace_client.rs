@@ -120,6 +120,13 @@ pub fn fetch_trace_latency(
     rx
 }
 
+/// Satu percobaan trace langsung sinkron (watchdog TUN, timeout
+/// pendek dari pemanggil).
+pub fn trace_direct_once(timeout: Duration) -> Result<TraceInfo, String> {
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+    fetch_trace(agent)
+}
+
 /// Cek trace langsung untuk mode TUN: tanpa proxy, karena egress
 /// jaringan sudah diarahkan lewat tunnel oleh helper.
 pub fn fetch_trace_direct(

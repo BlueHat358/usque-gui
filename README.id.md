@@ -42,6 +42,15 @@ token otomatis.
   GNOME/KDE dan memulihkannya bersih saat putus.
 - **Indikator trafik**: laju unduh/unggah dan total sesi di mode
   TUN, latensi trace di mode Proxy.
+- **Watchdog auto-reconnect**: saat terhubung, trace kesehatan
+  berjalan tiap 5 detik (timeout 3 detik); dua kegagalan beruntun
+  — atau stall trafik 5 detik (tx jalan, rx nyaris nol) plus satu
+  trace gagal — menyambung ulang profil yang sama otomatis
+  (deteksi terburuk sekitar 13 detik, sekitar 8 detik lewat jalur
+  cepat stall), maksimum 5 percobaan dengan backoff 5/15/30/60
+  detik. Bisa dimatikan di Pengaturan, bawaan aktif; jaringan
+  fisik hilang (hotspot mati) menundanya tanpa menghabiskan
+  percobaan.
 - **Diagnostik berlevel**: filter log Error/Warning/Info/Debug,
   salin/ekspor, redaksi rahasia di semua tempat.
 - **Uninstall bersih**: dari GUI — memutus tunnel, mencabut helper,

@@ -17,6 +17,7 @@ pub mod trace;
 pub mod traffic;
 pub mod tray;
 pub mod uninstall;
+pub mod watchdog;
 pub mod wizard;
 pub mod zt_callback;
 pub mod zt_endpoint;
@@ -58,6 +59,11 @@ pub use traffic::{
 pub use uninstall::{
     plan_uninstall, uninstall_confirmation_text, uninstall_removed_paths, uninstall_summary,
     UninstallFacts, UninstallStep,
+};
+pub use watchdog::{
+    backoff_secs, has_physical_default_route, is_traffic_stall, Watchdog, WatchdogAction,
+    WatchdogPhase, HEALTH_INTERVAL_SECS, MAX_RECONNECT_ATTEMPTS, STALL_WINDOW_SECS,
+    TRACE_TIMEOUT_SECS,
 };
 pub use zt_callback::{
     desktop_entry_points_to, parse_callback, render_desktop_entry, validate_callback, ZtCallback,

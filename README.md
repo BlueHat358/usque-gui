@@ -40,6 +40,15 @@ capture.
   GNOME/KDE settings and restores them cleanly on disconnect.
 - **Traffic indicator**: live up/down rates and session totals in
   TUN mode, trace latency in Proxy mode.
+- **Auto-reconnect watchdog**: while connected, a trace health
+  check runs every 5 seconds (3-second timeout); two consecutive
+  failures — or a 5-second traffic stall (tx flowing, rx near
+  zero) plus one failed trace — reconnects the same profile
+  automatically (worst-case detection about 13 seconds, about 8
+  seconds via the stall fast path), up to 5 attempts with
+  5/15/30/60-second backoff. Toggleable in Settings, on by
+  default; a lost physical network (hotspot off) pauses it
+  without consuming attempts.
 - **Leveled diagnostics**: Error/Warning/Info/Debug log filters,
   copy/export, secret redaction everywhere.
 - **Clean uninstall**: from the GUI — stops the tunnel, removes the

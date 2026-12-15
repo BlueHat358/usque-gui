@@ -5,6 +5,30 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-15
+
+### Added
+
+- Auto-reconnect watchdog for stalled connections (connected with
+  a trickle of traffic but pages never load — previously fixed by
+  manually disconnecting and reconnecting). While connected, a
+  WARP trace health check runs every 5 seconds with a 3-second
+  timeout; two consecutive failures trigger an automatic
+  disconnect + reconnect of the same profile (worst-case
+  detection about 13 seconds). A fast stall path samples TUN
+  traffic every second: tx flowing while rx stays near zero for
+  5 seconds runs a trace immediately, and one failed trace then
+  reconnects right away (detection about 8 seconds); a single
+  failed trace without a stall never reconnects. Up to 5 attempts
+  with 5/15/30/60-second backoff, then it stops with a clear
+  notice instead of looping. A lost physical network (hotspot
+  off, no physical default route) pauses reconnects without
+  consuming attempts. Manual disconnect, profile switching, the
+  wizard, and uninstall cancel the watchdog; the Home screen
+  shows the reconnect status with a cancel button. Toggle
+  "Auto-reconnect saat koneksi macet" in Settings (global, on by
+  default).
+
 ## [0.1.3] - 2026-12-11
 
 ### Fixed

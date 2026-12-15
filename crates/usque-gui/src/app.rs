@@ -4,7 +4,7 @@ use crate::paths;
 use crate::system_proxy::{ApplyOutcome, SystemProxyManager, SystemRunner};
 use crate::trace_client::{
     fetch_trace_direct, fetch_trace_latency, fetch_trace_via_proxy, fetch_trace_via_proxy_retry,
-    trace_via_socks_once,
+    trace_direct_once, trace_via_proxy_once, trace_via_socks_once,
 };
 use crate::tray::{spawn_tray, TrayCmd, TrayHandle};
 use crate::zt_handler;
@@ -30,16 +30,17 @@ use usque_logic::wizard::{
 };
 use usque_logic::{
     apply_zt_h2_endpoints, classify_license_failure, classify_zero_trust_register_failure,
-    connect_error_message, enrollment_url, format_bytes, format_rate, is_handshake_failure,
-    license_failure_key, license_notice, migrate_legacy, normalize_team_domain, parse_status_line,
-    plan_attempts_for, plan_uninstall, profile_switch_plan, rate_between, redact_secrets,
-    render_filtered, session_total, should_zt_next_attempt, transition,
-    uninstall_confirmation_text, validate_jwt, zero_trust_failure_advice, zt_attempt_snis,
-    zt_attempts_failure_message, zt_endpoint_v4_from_config, Account, AccountKind, Event,
-    LicenseNotice, LogEntry, LogFilter, LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType,
-    RateHistory, Settings, StatusKind, TraceInfo, TrafficRate, TrafficSample, Transport,
-    UninstallFacts, UninstallStep, WarpStatus, Winner, ZtEnrollmentSession,
-    ZERO_TRUST_CONSOLE_COMMAND, ZERO_TRUST_SNI,
+    connect_error_message, enrollment_url, format_bytes, format_rate, has_physical_default_route,
+    is_handshake_failure, is_traffic_stall, license_failure_key, license_notice, migrate_legacy,
+    normalize_team_domain, parse_status_line, plan_attempts_for, plan_uninstall,
+    profile_switch_plan, rate_between, redact_secrets, render_filtered, session_total,
+    should_zt_next_attempt, transition, uninstall_confirmation_text, validate_jwt,
+    zero_trust_failure_advice, zt_attempt_snis, zt_attempts_failure_message,
+    zt_endpoint_v4_from_config, Account, AccountKind, Event, LicenseNotice, LogEntry, LogFilter,
+    LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory, Settings, StatusKind,
+    TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep, WarpStatus,
+    Watchdog, WatchdogAction, WatchdogPhase, Winner, ZtEnrollmentSession, HEALTH_INTERVAL_SECS,
+    STALL_WINDOW_SECS, TRACE_TIMEOUT_SECS, ZERO_TRUST_CONSOLE_COMMAND, ZERO_TRUST_SNI,
 };
 
 /// Panduan mendapatkan team token Zero Trust: field nama tim,
@@ -278,6 +279,31 @@ pub struct UsqueApp {
     trace_latency_ms: Option<u64>,
     trace_last_at: Option<Instant>,
     latency_rx: Option<Receiver<Result<(TraceInfo, u64), String>>>,
+    // Watchdog auto-reconnect (F26): keputusan murni usque-logic,
+    // probe trace di thread pekerja, eksekusi disconnect/connect
+    // di GUI. Thread hanya membangunkan GUI pada kejadian berarti
+    // (gagal, jaringan berubah, pulih, tick siklus reconnect) agar
+    // jendela tersembunyi tidak ter-remap repaint berkala (m4).
+    watchdog: Watchdog,
+    watchdog_rx: Option<Receiver<WatchdogMsg>>,
+    watchdog_stop: Option<Arc<AtomicBool>>,
+    /// Thread watchdog beralih ke tick 1 detik selama siklus
+    /// reconnect/backoff (deadline percobaan + timer backoff).
+    watchdog_cycle: Arc<AtomicBool>,
+    /// Indikator Beranda saat macet/reconnect berjalan.
+    watchdog_status: Option<String>,
+    /// Siklus reconnect watchdog sedang berjalan.
+    watchdog_reconnecting: bool,
+    /// Disconnect saat ini diinisiasi watchdog (bukan user):
+    /// disconnect() tidak boleh membatalkan watchdog-nya sendiri.
+    watchdog_disconnecting: bool,
+    /// Connect percobaan reconnect dimulai (deadline verifikasi).
+    watchdog_attempt_started: Option<Instant>,
+    /// Backoff berakhir pada waktu ini.
+    watchdog_backoff_until: Option<Instant>,
+    /// Keadaan jaringan fisik terakhir yang dilaporkan thread
+    /// (dedupe log perubahan).
+    watchdog_physical_up: bool,
     // Uninstall bersih dari GUI (F22).
     uninstall_confirm: bool,
     uninstall_delete_config: bool,
@@ -342,6 +368,22 @@ enum ZtWatchMsg {
 enum DiagMsg {
     Log(String),
     Done(Option<Winner>),
+}
+
+/// Pesan thread watchdog (F26) ke GUI.
+enum WatchdogMsg {
+    /// Hasil satu health check yang berarti (gagal, jaringan fisik
+    /// berubah, atau pulih sesudah gagal). Trace sukses rutin tidak
+    /// dikirim agar GUI tersembunyi tidak dibangunkan berkala.
+    Health {
+        ok: bool,
+        stall: bool,
+        physical_up: bool,
+        latency_ms: Option<u64>,
+        detail: String,
+    },
+    /// Tick 1 detik selama siklus reconnect/backoff.
+    Tick,
 }
 
 /// Pesan dari worker thread TUN (start + polling + stop) ke GUI.
@@ -566,6 +608,16 @@ impl UsqueApp {
             trace_latency_ms: None,
             trace_last_at: None,
             latency_rx: None,
+            watchdog: Watchdog::new(),
+            watchdog_rx: None,
+            watchdog_stop: None,
+            watchdog_cycle: Arc::new(AtomicBool::new(false)),
+            watchdog_status: None,
+            watchdog_reconnecting: false,
+            watchdog_disconnecting: false,
+            watchdog_attempt_started: None,
+            watchdog_backoff_until: None,
+            watchdog_physical_up: true,
             uninstall_confirm: false,
             uninstall_delete_config: false,
             uninstall_pending: false,
@@ -1078,6 +1130,8 @@ impl UsqueApp {
     /// profil itu; sesi lama (bila ada) diputus dulu oleh pemanggil
     /// konfirmasi.
     fn apply_profile_switch(&mut self, profile_id: &str) {
+        // Ganti profil membatalkan siklus auto-reconnect profil lama.
+        self.cancel_watchdog();
         // Simpan settings profil lama sebelum beralih.
         self.persist_active_settings();
         if let Err(e) = self.store.set_active(profile_id) {
@@ -1304,6 +1358,7 @@ impl UsqueApp {
             self.notice = Some("Putuskan koneksi dulu sebelum menjalankan wizard lagi.".into());
             return;
         }
+        self.cancel_watchdog();
         self.settings.reset_onboarding();
         self.persist_active_settings();
         self.wizard_active = true;
@@ -1449,6 +1504,12 @@ impl UsqueApp {
     }
 
     fn connect(&mut self) {
+        // Connect manual user = sesi baru: counter watchdog bersih.
+        // Connect percobaan reconnect tidak mereset siklusnya.
+        if !self.watchdog_reconnecting {
+            self.watchdog.reset();
+            self.watchdog_status = None;
+        }
         self.connect_inner(true);
     }
 
@@ -2005,7 +2066,17 @@ impl UsqueApp {
                         }
                     }
                     TrayCmd::Disconnect => {
-                        if on_tray_disconnect(&self.state) == DisconnectAction::StartDisconnect {
+                        if self.watchdog_reconnecting {
+                            // Putuskan di tengah backoff reconnect:
+                            // batalkan siklusnya.
+                            self.push_log_debug("tray: Putuskan (batalkan auto-reconnect)".into());
+                            self.cancel_watchdog();
+                            if self.session_active() {
+                                self.disconnect();
+                            }
+                        } else if on_tray_disconnect(&self.state)
+                            == DisconnectAction::StartDisconnect
+                        {
                             self.push_log_debug("tray: Putuskan".into());
                             self.disconnect();
                         }
@@ -2097,6 +2168,12 @@ impl UsqueApp {
     }
 
     fn disconnect(&mut self) {
+        // Putuskan oleh user/sistem (bukan siklus watchdog sendiri)
+        // membatalkan auto-reconnect: watchdog tidak boleh
+        // menyambung lagi sesi yang sengaja diputus.
+        if !self.watchdog_disconnecting {
+            self.cancel_watchdog();
+        }
         if matches!(self.state, usque_logic::State::Disconnecting) {
             // Idempoten: stop worker sudah berjalan; jangan kirim
             // stop berulang (temuan lapangan 11 Desember 2026).
@@ -2126,6 +2203,360 @@ impl UsqueApp {
         self.push_log("core dihentikan".into());
         // Proxy sistem tidak boleh menunjuk SOCKS/HTTP yang sudah mati.
         self.sync_system_proxy();
+    }
+
+    // --- Watchdog auto-reconnect (F26) ---
+    //
+    // Health check trace tiap 5 detik (timeout 3 detik) di thread
+    // pekerja; 2 gagal beruntun -> reconnect (deteksi terburuk
+    // ±13 detik). Jalur cepat stall: sampler trafik TUN 1 detik
+    // melihat tx bertambah tetapi rx nyaris nol selama 5 detik ->
+    // trace saat itu juga; gagal -> reconnect segera (±8 detik).
+    // Keputusan murni di usque_logic::watchdog; GUI mengeksekusi
+    // disconnect/connect profil aktif yang sama.
+
+    fn watchdog_enabled(&self) -> bool {
+        self.store.auto_reconnect
+            && !self.wizard_active
+            && !self.uninstall_pending
+            && self.uninstall_rx.is_none()
+    }
+
+    /// Mulai thread probe bila Connected dan watchdog aktif.
+    fn start_watchdog(&mut self) {
+        if self.watchdog_rx.is_some()
+            || self.watchdog_reconnecting
+            || !self.watchdog_enabled()
+            || !matches!(self.state, usque_logic::State::Connected { .. })
+        {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<WatchdogMsg>();
+        let tx = WakeTx::new(tx, self.wake_ctx());
+        let stop = Arc::new(AtomicBool::new(false));
+        self.watchdog_cycle.store(false, Ordering::SeqCst);
+        let stop_thread = stop.clone();
+        let cycle = self.watchdog_cycle.clone();
+        let mode = self.active_mode();
+        let proxy_type = self.settings.proxy_type;
+        let proxy_port = self.settings.proxy_port;
+        std::thread::spawn(move || {
+            watchdog_worker(tx, stop_thread, cycle, mode, proxy_type, proxy_port)
+        });
+        self.watchdog_rx = Some(rx);
+        self.watchdog_stop = Some(stop);
+        self.push_log_debug(format!(
+            "watchdog aktif: trace tiap {HEALTH_INTERVAL_SECS} detik (timeout {TRACE_TIMEOUT_SECS} detik)"
+        ));
+    }
+
+    fn stop_watchdog_thread(&mut self) {
+        if let Some(stop) = self.watchdog_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.watchdog_rx = None;
+        self.watchdog_cycle.store(false, Ordering::SeqCst);
+    }
+
+    /// Batalkan watchdog + siklus reconnect yang berjalan (user
+    /// Putuskan, ganti profil, wizard, uninstall, toggle mati).
+    fn cancel_watchdog(&mut self) {
+        if self.watchdog_reconnecting {
+            self.push_log("auto-reconnect dibatalkan".into());
+        }
+        self.stop_watchdog_thread();
+        self.watchdog.user_cancel();
+        self.watchdog_reconnecting = false;
+        self.watchdog_disconnecting = false;
+        self.watchdog_attempt_started = None;
+        self.watchdog_backoff_until = None;
+        self.watchdog_status = None;
+    }
+
+    /// Proses pesan thread watchdog + timer siklus reconnect.
+    /// Dipanggil tiap frame sesudah poll_channels; Tick thread
+    /// membangunkan frame saat tersembunyi selama siklus berjalan.
+    fn poll_watchdog(&mut self) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.watchdog_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        for msg in msgs {
+            match msg {
+                WatchdogMsg::Health {
+                    ok,
+                    stall,
+                    physical_up,
+                    latency_ms,
+                    detail,
+                } => self.on_watchdog_health(ok, stall, physical_up, latency_ms, detail),
+                WatchdogMsg::Tick => {}
+            }
+        }
+        // Sesi Connected tanpa thread probe (baru connect, toggle
+        // baru dinyalakan): mulai watchdog.
+        if !self.watchdog_reconnecting {
+            if matches!(self.state, usque_logic::State::Connected { .. }) {
+                self.start_watchdog();
+            } else if self.watchdog_rx.is_some()
+                && !matches!(self.state, usque_logic::State::Connecting { .. })
+            {
+                // Sesi berakhir (user disconnect / error): probe
+                // berhenti, counter bersih untuk sesi berikutnya.
+                self.stop_watchdog_thread();
+                self.watchdog.reset();
+                self.watchdog_status = None;
+            }
+            return;
+        }
+        // Siklus reconnect berjalan: nilai keadaan sesi saat ini.
+        if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
+            self.push_log_warn(
+                "auto-reconnect berhenti: cleanup TUN gagal, selesaikan cleanup dulu".into(),
+            );
+            self.notice = Some(
+                "Auto-reconnect berhenti karena cleanup TUN gagal. Selesaikan cleanup dulu.".into(),
+            );
+            self.cancel_watchdog();
+            return;
+        }
+        match self.watchdog.phase() {
+            WatchdogPhase::Reconnecting => {
+                if self.watchdog_attempt_started.is_none() {
+                    // Disconnect awal siklus selesai -> connect
+                    // percobaan. Error saat disconnect awal (helper
+                    // tidak responsif) = siklus berhenti jujur.
+                    match self.state {
+                        usque_logic::State::Disconnected => self.watchdog_connect_attempt(),
+                        usque_logic::State::Error { .. } => {
+                            self.push_log_warn(
+                                "auto-reconnect berhenti: disconnect awal gagal".into(),
+                            );
+                            self.cancel_watchdog();
+                        }
+                        _ => {}
+                    }
+                } else if matches!(self.state, usque_logic::State::Error { .. }) {
+                    // Percobaan connect gagal final. Percobaan SNI
+                    // Zero Trust berikutnya masih bagian percobaan
+                    // yang sama: handler ZT sudah connect ulang
+                    // (state Connecting), jadi Error di sini berarti
+                    // tidak ada percobaan ZT tersisa.
+                    self.watchdog_attempt_failed("connect gagal".into());
+                } else if self
+                    .watchdog_attempt_started
+                    .map(|t| t.elapsed() >= Duration::from_secs(60))
+                    .unwrap_or(false)
+                    && !self.pending_connect_after_enroll
+                {
+                    self.watchdog_attempt_failed(
+                        "percobaan connect tidak terverifikasi warp aktif dalam 60 detik".into(),
+                    );
+                }
+            }
+            WatchdogPhase::Backoff
+                if self
+                    .watchdog_backoff_until
+                    .map(|t| Instant::now() >= t)
+                    .unwrap_or(false)
+                    && matches!(
+                        self.state,
+                        usque_logic::State::Disconnected | usque_logic::State::Error { .. }
+                    )
+                    && self.core.is_none()
+                    && !self.tun_session_active() =>
+            {
+                let physical_up = physical_network_up();
+                self.on_watchdog_physical(physical_up);
+                match self.watchdog.on_backoff_elapsed() {
+                    WatchdogAction::StartReconnect { attempt } => {
+                        self.watchdog_backoff_until = None;
+                        self.push_log(format!("auto-reconnect: percobaan {attempt} dimulai"));
+                        self.watchdog_connect_attempt();
+                    }
+                    WatchdogAction::WaitForNetwork => {
+                        self.watchdog_backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                        self.watchdog_status =
+                            Some("Jaringan fisik hilang, auto-reconnect ditunda…".into());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_watchdog_physical(&mut self, up: bool) {
+        if up != self.watchdog_physical_up {
+            self.watchdog_physical_up = up;
+            if up {
+                self.push_log("watchdog: jaringan fisik kembali".into());
+            } else {
+                self.push_log(
+                    "watchdog: jaringan fisik hilang (hotspot mati?); auto-reconnect ditunda tanpa menghabiskan percobaan"
+                        .into(),
+                );
+            }
+        }
+        let action = self.watchdog.on_physical_network(up);
+        self.execute_watchdog_action(action);
+    }
+
+    fn on_watchdog_health(
+        &mut self,
+        ok: bool,
+        stall: bool,
+        physical_up: bool,
+        latency_ms: Option<u64>,
+        detail: String,
+    ) {
+        if self.watchdog_reconnecting {
+            return;
+        }
+        self.on_watchdog_physical(physical_up);
+        if self.watchdog_reconnecting {
+            return;
+        }
+        if ok {
+            self.push_log_debug(format!(
+                "watchdog: trace sehat{}",
+                latency_ms
+                    .map(|ms| format!(" ({ms} ms)"))
+                    .unwrap_or_default()
+            ));
+        } else if physical_up {
+            self.push_log(format!(
+                "watchdog: trace gagal{} ({detail})",
+                if stall { " + stall trafik" } else { "" }
+            ));
+        }
+        let action = self.watchdog.on_trace(ok, stall);
+        if !ok
+            && physical_up
+            && self.watchdog.phase() == WatchdogPhase::Suspect
+            && !self.watchdog_reconnecting
+        {
+            self.watchdog_status = Some("Koneksi bermasalah terdeteksi, memeriksa ulang…".into());
+        }
+        self.execute_watchdog_action(action);
+    }
+
+    fn execute_watchdog_action(&mut self, action: WatchdogAction) {
+        match action {
+            WatchdogAction::None | WatchdogAction::WaitForNetwork => {
+                if action == WatchdogAction::WaitForNetwork && !self.watchdog_physical_up {
+                    self.watchdog_status =
+                        Some("Jaringan fisik hilang, auto-reconnect ditunda…".into());
+                }
+            }
+            WatchdogAction::StartReconnect { attempt } => {
+                self.begin_watchdog_reconnect(attempt);
+            }
+            WatchdogAction::ScheduleBackoff {
+                attempt,
+                delay_secs,
+            } => {
+                self.watchdog_backoff_until =
+                    Some(Instant::now() + Duration::from_secs(delay_secs));
+                self.watchdog_status = Some(format!(
+                    "Koneksi macet terdeteksi, menyambung ulang (percobaan {} sesudah {delay_secs} detik)…",
+                    attempt + 1
+                ));
+                self.push_log(format!(
+                    "auto-reconnect: percobaan {attempt} gagal; backoff {delay_secs} detik"
+                ));
+            }
+            WatchdogAction::Exhausted => {
+                self.push_log_error("auto-reconnect gagal 5 kali; berhenti mencoba".into());
+                self.notice = Some("Auto-reconnect gagal 5 kali; periksa jaringan/hotspot".into());
+                self.stop_watchdog_thread();
+                self.watchdog_reconnecting = false;
+                self.watchdog_attempt_started = None;
+                self.watchdog_backoff_until = None;
+                self.watchdog_status = None;
+            }
+            WatchdogAction::Recovered => {
+                self.push_log("watchdog: koneksi pulih, warp aktif lagi".into());
+                self.watchdog_status = None;
+            }
+        }
+    }
+
+    /// Mulai siklus reconnect: putuskan sesi macet (cleanup jalur
+    /// disconnect existing), connect menyusul saat Disconnected.
+    fn begin_watchdog_reconnect(&mut self, attempt: u32) {
+        if !matches!(self.state, usque_logic::State::Connected { .. }) {
+            self.watchdog.reset();
+            return;
+        }
+        self.mode = self.active_mode();
+        self.watchdog_reconnecting = true;
+        self.watchdog_attempt_started = None;
+        self.watchdog_backoff_until = None;
+        self.watchdog_cycle.store(true, Ordering::SeqCst);
+        self.watchdog_status = Some(format!(
+            "Koneksi macet terdeteksi, menyambung ulang (percobaan {attempt})…"
+        ));
+        self.push_log(format!(
+            "koneksi macet terdeteksi; auto-reconnect percobaan {attempt}: memutuskan sesi…"
+        ));
+        self.watchdog_disconnecting = true;
+        self.disconnect();
+        self.watchdog_disconnecting = false;
+    }
+
+    /// Connect percobaan reconnect profil aktif yang sama.
+    fn watchdog_connect_attempt(&mut self) {
+        self.watchdog_attempt_started = Some(Instant::now());
+        self.watchdog_status = Some(format!(
+            "Koneksi macet terdeteksi, menyambung ulang (percobaan {})…",
+            self.watchdog.attempts()
+        ));
+        self.push_log(format!(
+            "auto-reconnect: menghubungkan kembali (percobaan {})…",
+            self.watchdog.attempts()
+        ));
+        self.connect();
+        // Connect ditolak seketika (settings/akun/cleanup): hitung
+        // gagal sekarang, jangan menunggu deadline 60 detik.
+        // Enroll ZT yang tertunda bukan kegagalan.
+        if matches!(self.state, usque_logic::State::Disconnected)
+            && !self.pending_connect_after_enroll
+            && self.account_busy.is_none()
+        {
+            self.watchdog_attempt_failed("connect ditolak sebelum mulai".into());
+        }
+    }
+
+    fn watchdog_attempt_failed(&mut self, detail: String) {
+        self.watchdog_attempt_started = None;
+        self.push_log_warn(format!("auto-reconnect: percobaan gagal ({detail})"));
+        // Bersihkan sisa sesi percobaan sebelum backoff/connect
+        // berikutnya (core proxy yatim / TUN setengah jalan).
+        if self.core.is_some() || self.tun_session_active() {
+            self.watchdog_disconnecting = true;
+            self.disconnect();
+            self.watchdog_disconnecting = false;
+        }
+        let action = self.watchdog.on_reconnect_failed();
+        self.execute_watchdog_action(action);
+    }
+
+    /// Trace verifikasi membuktikan warp aktif sesudah reconnect.
+    fn watchdog_succeeded(&mut self) {
+        if !self.watchdog_reconnecting {
+            return;
+        }
+        let action = self.watchdog.on_reconnect_succeeded();
+        self.watchdog_reconnecting = false;
+        self.watchdog_attempt_started = None;
+        self.watchdog_backoff_until = None;
+        self.watchdog_status = None;
+        self.stop_watchdog_thread();
+        self.execute_watchdog_action(action);
+        self.start_watchdog();
     }
 
     /// Ganti tipe proxy saat Connected{Proxy}: restart core dengan
@@ -2334,6 +2765,7 @@ impl UsqueApp {
             );
             return;
         };
+        self.cancel_watchdog();
         self.uninstall_confirm = false;
         self.uninstall_done = None;
         self.uninstall_before = Self::existing_uninstall_paths();
@@ -2750,6 +3182,9 @@ impl UsqueApp {
                                 // Kombinasi ZT yang warp aktif
                                 // disimpan ke profil.
                                 self.zt_save_winner();
+                                // Warp aktif terverifikasi sesudah
+                                // reconnect watchdog = siklus selesai.
+                                self.watchdog_succeeded();
                             } else {
                                 self.on_trace_failed("trace menunjukkan warp tidak aktif".into());
                             }
@@ -3432,6 +3867,144 @@ fn wait_or_stop(stop: &AtomicBool, dur: Duration) -> bool {
 /// Worker sinkronisasi startup: satu kali status ke helper.
 /// Connected → adopsi + polling; InProgress → tunggu connected;
 /// CleanupFailed → laporkan; selain itu sesi dibersihkan diam-diam.
+/// Jaringan fisik ada? Default route bukan lewat usque0 di
+/// /proc/net/route. Gagal baca = anggap ada (jangan menunda
+/// reconnect karena file tidak terbaca).
+fn physical_network_up() -> bool {
+    match std::fs::read_to_string("/proc/net/route") {
+        Ok(text) => has_physical_default_route(&text, "usque0"),
+        Err(_) => true,
+    }
+}
+
+/// Thread probe watchdog (F26): trace tiap 5 detik (timeout 3
+/// detik) + sampler trafik TUN 1 detik untuk jalur cepat stall.
+/// Hanya kejadian berarti yang dikirim ke GUI (trace gagal,
+/// jaringan fisik berubah, pulih sesudah gagal) agar jendela
+/// tersembunyi tidak dibangunkan repaint berkala (temuan m4).
+/// Selama siklus reconnect (`cycle`) thread hanya mengirim Tick
+/// 1 detik untuk timer backoff/deadline GUI.
+fn watchdog_worker(
+    tx: WakeTx<WatchdogMsg>,
+    stop: Arc<AtomicBool>,
+    cycle: Arc<AtomicBool>,
+    mode: Mode,
+    proxy_type: ProxyType,
+    proxy_port: u16,
+) {
+    let started = Instant::now();
+    let mut last_probe: Option<Instant> = None;
+    let mut last_tick = Instant::now();
+    let mut last_physical: Option<bool> = None;
+    let mut fail_streak_sent: u32 = 0;
+    let mut samples: Vec<TrafficSample> = Vec::new();
+    let mut last_sample = Instant::now() - Duration::from_secs(1);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if cycle.load(Ordering::SeqCst) {
+            if last_tick.elapsed() >= Duration::from_secs(1) {
+                last_tick = Instant::now();
+                tx.send(WatchdogMsg::Tick);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        // Sampler trafik TUN 1 detik (jalur cepat stall).
+        let mut stall_now = false;
+        if mode == Mode::Tun && last_sample.elapsed() >= Duration::from_secs(1) {
+            last_sample = Instant::now();
+            if let Some(mut sample) = read_tun_traffic_sample() {
+                sample.at_ms = started.elapsed().as_millis() as u64;
+                samples.push(sample);
+                let window_ms = STALL_WINDOW_SECS * 1000;
+                samples.retain(|s| sample.at_ms.saturating_sub(s.at_ms) <= window_ms + 1000);
+                if let Some(old) = samples
+                    .iter()
+                    .find(|s| sample.at_ms.saturating_sub(s.at_ms) >= window_ms - 500)
+                {
+                    stall_now = is_traffic_stall(
+                        sample.rx_bytes.saturating_sub(old.rx_bytes),
+                        sample.tx_bytes.saturating_sub(old.tx_bytes),
+                    );
+                }
+            }
+        }
+        let probe_due = last_probe
+            .map(|t| t.elapsed() >= Duration::from_secs(HEALTH_INTERVAL_SECS))
+            .unwrap_or(true);
+        // Jalur cepat: stall 5 detik memicu trace saat itu juga,
+        // tidak menunggu batas siklus 5 detik berikutnya.
+        let stall_probe = stall_now
+            && last_probe
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+        if !probe_due && !stall_probe {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        last_probe = Some(Instant::now());
+        let physical_up = physical_network_up();
+        let physical_changed = last_physical != Some(physical_up);
+        last_physical = Some(physical_up);
+        if !physical_up {
+            if physical_changed || fail_streak_sent > 0 {
+                tx.send(WatchdogMsg::Health {
+                    ok: false,
+                    stall: false,
+                    physical_up: false,
+                    latency_ms: None,
+                    detail: "jaringan fisik hilang".into(),
+                });
+            }
+            continue;
+        }
+        let trace_started = Instant::now();
+        let result = match mode {
+            Mode::Tun => trace_direct_once(Duration::from_secs(TRACE_TIMEOUT_SECS)),
+            Mode::Proxy => trace_via_proxy_once(
+                proxy_type,
+                proxy_port,
+                Duration::from_secs(TRACE_TIMEOUT_SECS),
+            ),
+        };
+        let latency_ms = trace_started.elapsed().as_millis() as u64;
+        let (ok, detail) = match result {
+            Ok(info) if info.warp.is_warp() => (true, String::new()),
+            Ok(info) => (
+                false,
+                format!(
+                    "trace warp tidak aktif (egress {})",
+                    info.ip.as_deref().unwrap_or("?")
+                ),
+            ),
+            Err(e) => (false, e),
+        };
+        if ok {
+            if fail_streak_sent > 0 || physical_changed {
+                tx.send(WatchdogMsg::Health {
+                    ok: true,
+                    stall: false,
+                    physical_up: true,
+                    latency_ms: Some(latency_ms),
+                    detail: String::new(),
+                });
+            }
+            fail_streak_sent = 0;
+        } else {
+            fail_streak_sent += 1;
+            tx.send(WatchdogMsg::Health {
+                ok: false,
+                stall: stall_now,
+                physical_up: true,
+                latency_ms: Some(latency_ms),
+                detail,
+            });
+        }
+    }
+}
+
 /// Watcher handoff token callback (F25/m8): polling zt-token.txt
 /// tiap 300 ms hanya selama sesi menunggu; token valid bentuknya
 /// diteruskan ke GUI dan file dihapus. Lewat TTL sesi -> Expired.
@@ -3910,6 +4483,7 @@ impl eframe::App for UsqueApp {
             }
         }
         self.poll_channels(ctx);
+        self.poll_watchdog();
         self.poll_zt(ctx);
         self.poll_traffic();
         self.handle_tray(ctx);
@@ -4646,6 +5220,18 @@ impl UsqueApp {
                     );
                 }
                 ui.add_space(12.0);
+            }
+            // Indikator watchdog auto-reconnect (F26) + jalan keluar
+            // manual selama siklus reconnect/backoff berjalan.
+            if let Some(status) = self.watchdog_status.clone() {
+                ui.colored_label(egui::Color32::from_rgb(200, 140, 40), status);
+                if self.watchdog_reconnecting && ui.button("Batalkan auto-reconnect").clicked() {
+                    self.cancel_watchdog();
+                    if self.session_active() {
+                        self.disconnect();
+                    }
+                }
+                ui.add_space(8.0);
             }
             match self.state {
                 usque_logic::State::Connected { .. } | usque_logic::State::Connecting { .. } => {
@@ -5497,6 +6083,29 @@ impl UsqueApp {
             }
         }
         ui.separator();
+        ui.heading("Auto-reconnect");
+        ui.label(
+            "Watchdog memeriksa kesehatan koneksi saat terhubung: trace \
+             tiap 5 detik, dan stall trafik (tx jalan, rx nyaris nol 5 \
+             detik) memicu trace saat itu juga. Koneksi macet disambung \
+             ulang otomatis, maksimum 5 percobaan dengan backoff. \
+             Pengaturan global, berlaku semua profil.",
+        );
+        let mut auto_reconnect = self.store.auto_reconnect;
+        if ui
+            .checkbox(&mut auto_reconnect, "Auto-reconnect saat koneksi macet")
+            .changed()
+        {
+            self.store.auto_reconnect = auto_reconnect;
+            self.persist_store();
+            if auto_reconnect {
+                self.push_log("auto-reconnect diaktifkan".into());
+                self.start_watchdog();
+            } else {
+                self.push_log("auto-reconnect dimatikan".into());
+                self.cancel_watchdog();
+            }
+        }
         ui.separator();
         ui.heading("Wizard");
         ui.label(
@@ -6254,5 +6863,54 @@ mod tray_window_tests {
             .all(|l| l.level == LogLevel::Debug));
         app.show_window(&ctx);
         assert!(!app.window_hidden);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn watchdog_two_trace_failures_start_reconnect_cycle() {
+        let mut app = UsqueApp::default();
+        app.store = ProfileStore::default();
+        app.wizard_active = false;
+        app.state = usque_logic::State::Connected {
+            mode: Mode::Proxy,
+            since_unix: 1,
+        };
+        app.mode = Mode::Proxy;
+        // Satu kegagalan sesaat tanpa stall: belum reconnect.
+        app.on_watchdog_health(false, false, true, Some(3000), "timeout".into());
+        assert!(!app.watchdog_reconnecting);
+        assert_eq!(app.watchdog.phase(), WatchdogPhase::Suspect);
+        // Kegagalan kedua beruntun: siklus reconnect dimulai dan
+        // sesi macet diputuskan.
+        app.on_watchdog_health(false, false, true, Some(3000), "timeout".into());
+        assert!(app.watchdog_reconnecting);
+        assert!(app.watchdog_status.is_some());
+        // Disconnect proxy sinkron selesai; poll berikutnya connect
+        // percobaan (ditolak: belum ada akun) -> backoff, bukan loop.
+        app.poll_watchdog();
+        assert_eq!(app.watchdog.phase(), WatchdogPhase::Backoff);
+        assert!(app.watchdog_backoff_until.is_some());
+        // Batalkan di tengah backoff (user Putuskan): siklus berhenti.
+        app.cancel_watchdog();
+        assert!(!app.watchdog_reconnecting);
+        assert_eq!(app.watchdog.phase(), WatchdogPhase::Healthy);
+        assert!(app.watchdog_status.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn watchdog_stall_failure_reconnects_immediately() {
+        let mut app = UsqueApp::default();
+        app.store = ProfileStore::default();
+        app.wizard_active = false;
+        app.state = usque_logic::State::Connected {
+            mode: Mode::Tun,
+            since_unix: 1,
+        };
+        app.mode = Mode::Tun;
+        // Jalur cepat stall: satu trace gagal + stall = reconnect.
+        app.on_watchdog_health(false, true, true, Some(3000), "timeout".into());
+        assert!(app.watchdog_reconnecting);
+        app.cancel_watchdog();
     }
 }
