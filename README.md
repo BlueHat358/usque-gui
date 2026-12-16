@@ -141,7 +141,10 @@ this version*, download progress, SHA256 verification against the
 release checksum before anything is replaced, then a *Restart
 now* button. No browser or terminal needed, and nothing installs
 without your click (the optional automatic check on startup is
-off by default and only notifies).
+off by default and only notifies). The check does not use the
+GitHub API (whose unauthenticated per-IP quota is exhausted on
+shared egress IPs such as WARP): the version comes from the
+`releases/latest` redirect and notes from the Atom feed.
 
 While TUN is connected, the download + verification run while you
 stay online; installing then asks for confirmation because TUN is

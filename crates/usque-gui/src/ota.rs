@@ -7,10 +7,18 @@
 //! saat start (bila diaktifkan) hanya memeriksa + memberi tahu.
 //!
 //! Keamanan: URL unduhan + setiap redirect hanya https ke
-//! github.com/objects.githubusercontent.com; asset diverifikasi
+//! github.com + host asset GitHub
+//! (objects/release-assets.githubusercontent.com); asset diverifikasi
 //! SHA256 dari asset `.sha256` rilis sebelum apa pun dijalankan
 //! atau diganti; kegagalan unduh/verifikasi berhenti dengan file
 //! lama utuh.
+//!
+//! Cek update sengaja TANPA api.github.com (v0.1.6): API tanpa
+//! auth dibatasi 60 request/jam per IP dan egress WARP adalah IP
+//! bersama, sehingga cek di lapangan kena HTTP 403. Versi
+//! terbaru dibaca dari redirect halaman `releases/latest`,
+//! catatan dari feed atom, asset dari pola nama deterministik
+//! yang keberadaannya diverifikasi lewat HEAD.
 
 use crate::core_proc::WakeTx;
 use std::io::{Read, Write};
@@ -20,16 +28,16 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 use usque_logic::{PackageForm, ReleaseInfo};
 
-const LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/BlueHat358/usque-gui/releases/latest";
 /// Batas asset OTA (AppImage/zip ±10 MB; margin besar).
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_API_BYTES: u64 = 1024 * 1024;
+const MAX_ATOM_BYTES: u64 = 1024 * 1024;
+/// Jeda sebelum satu-satunya retry kegagalan jaringan sesaat.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
 
 pub enum OtaMsg {
     Log(String),
     DebugLog(String),
-    /// Progress unduh asset (byte terunduh, total dari API).
+    /// Progress unduh asset (byte terunduh, total dari HEAD).
     Progress {
         downloaded: u64,
         total: u64,
@@ -119,15 +127,47 @@ pub fn detect_form() -> (PackageForm, Option<PathBuf>, Option<PathBuf>) {
 }
 
 fn http_agent() -> ureq::Agent {
+    http_agent_timeout(Duration::from_secs(60))
+}
+
+fn http_agent_timeout(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .redirects(0)
         .user_agent(&format!("usque-gui/{}", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
+/// Klasifikasi error ureq jadi pesan jujur/spesifik (403/429
+/// batas IP bersama, 404 tidak ditemukan, jaringan putus).
+fn classify_ureq_error(e: ureq::Error, what: &str) -> usque_logic::UpdateCheckError {
+    match e {
+        ureq::Error::Status(code, _) => usque_logic::classify_update_http_status(code, what)
+            .unwrap_or(usque_logic::UpdateCheckError::Http(code)),
+        ureq::Error::Transport(t) => usque_logic::UpdateCheckError::Network(t.to_string()),
+    }
+}
+
+/// Jalankan permintaan; kegagalan jaringan sesaat (connection
+/// reset/timeout) dicoba ulang SEKALI sesudah jeda 2 detik.
+/// Tidak ada loop retry otomatis lain tanpa klik user.
+fn with_one_retry<T>(
+    mut attempt: impl FnMut() -> Result<T, usque_logic::UpdateCheckError>,
+) -> Result<T, usque_logic::UpdateCheckError> {
+    match attempt() {
+        Err(usque_logic::UpdateCheckError::Network(detail))
+            if usque_logic::is_transient_network_error(&detail) =>
+        {
+            std::thread::sleep(RETRY_DELAY);
+            attempt()
+        }
+        other => other,
+    }
+}
+
 /// GET dengan redirect manual tervalidasi host (asset GitHub
-/// me-redirect github.com -> objects.githubusercontent.com).
+/// me-redirect github.com -> host asset GitHub).
+/// Kegagalan jaringan sesaat di satu hop dicoba ulang sekali.
 fn get_validated(url: &str) -> Result<ureq::Response, String> {
     if !usque_logic::download_url_allowed(url) {
         return Err(format!("URL unduhan tidak diizinkan: {url}"));
@@ -135,11 +175,13 @@ fn get_validated(url: &str) -> Result<ureq::Response, String> {
     let agent = http_agent();
     let mut current = url.to_string();
     for _ in 0..6 {
-        let resp = agent
-            .get(&current)
-            .set("Accept", "application/vnd.github+json")
-            .call()
-            .map_err(|e| format!("permintaan gagal ({current}): {e}"))?;
+        let resp = with_one_retry(|| {
+            agent
+                .get(&current)
+                .call()
+                .map_err(|e| classify_ureq_error(e, "file update"))
+        })
+        .map_err(|e| format!("permintaan update gagal: {}", e.detail_id()))?;
         let status = resp.status();
         if (300..400).contains(&status) {
             let location = resp
@@ -155,11 +197,57 @@ fn get_validated(url: &str) -> Result<ureq::Response, String> {
             continue;
         }
         if status != 200 {
-            return Err(format!("server menjawab HTTP {status} untuk {current}"));
+            let e = usque_logic::classify_update_http_status(status, "file update")
+                .unwrap_or(usque_logic::UpdateCheckError::Http(status));
+            return Err(format!("permintaan update gagal: {}", e.detail_id()));
         }
         return Ok(resp);
     }
     Err("terlalu banyak redirect unduhan".to_string())
+}
+
+/// HEAD tervalidasi host mengikuti redirect manual; mengembalikan
+/// Content-Length akhir bila server menyebutnya. Dipakai
+/// memverifikasi keberadaan asset sebelum install ditawarkan
+/// (404 = asset tidak ada) sekaligus ukuran untuk progress.
+fn head_validated(url: &str, what: &str) -> Result<Option<u64>, usque_logic::UpdateCheckError> {
+    if !usque_logic::download_url_allowed(url) {
+        return Err(usque_logic::UpdateCheckError::Invalid(format!(
+            "URL tidak diizinkan: {url}"
+        )));
+    }
+    let agent = http_agent_timeout(Duration::from_secs(15));
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        let resp = with_one_retry(|| {
+            agent
+                .head(&current)
+                .call()
+                .map_err(|e| classify_ureq_error(e, what))
+        })?;
+        let status = resp.status();
+        if (300..400).contains(&status) {
+            let location = resp.header("Location").ok_or_else(|| {
+                usque_logic::UpdateCheckError::Invalid(format!("redirect {status} tanpa Location"))
+            })?;
+            if !usque_logic::download_url_allowed(location) {
+                return Err(usque_logic::UpdateCheckError::Invalid(format!(
+                    "redirect ke host tidak diizinkan: {location}"
+                )));
+            }
+            current = location.to_string();
+            continue;
+        }
+        if let Some(e) = usque_logic::classify_update_http_status(status, what) {
+            return Err(e);
+        }
+        return Ok(resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok()));
+    }
+    Err(usque_logic::UpdateCheckError::Invalid(
+        "terlalu banyak redirect".to_string(),
+    ))
 }
 
 fn read_capped(resp: ureq::Response, cap: u64) -> Result<Vec<u8>, String> {
@@ -174,38 +262,72 @@ fn read_capped(resp: ureq::Response, cap: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Periksa rilis terbaru di thread pekerja.
+/// Periksa rilis terbaru di thread pekerja, tanpa API GitHub:
+/// HEAD `releases/latest` (redirect ke tag), catatan dari feed
+/// atom, asset deterministik diverifikasi HEAD.
 pub fn check_latest(ctx: Option<eframe::egui::Context>) -> Receiver<OtaMsg> {
     let (tx, rx) = channel::<OtaMsg>();
     let tx = WakeTx::new(tx, ctx);
     std::thread::spawn(move || {
-        let result = (|| -> Result<Option<ReleaseInfo>, String> {
-            let agent = http_agent();
-            let resp = agent
-                .get(LATEST_RELEASE_API)
-                .set("Accept", "application/vnd.github+json")
-                .call()
-                .map_err(|e| format!("cek update gagal: {e}"))?;
-            if resp.status() != 200 {
-                return Err(format!(
-                    "cek update gagal: GitHub menjawab HTTP {}",
-                    resp.status()
-                ));
-            }
-            let body = read_capped(resp, MAX_API_BYTES)?;
-            let text = String::from_utf8_lossy(&body);
-            let release = usque_logic::parse_latest_release(&text)?;
-            let running = usque_logic::Version::parse(env!("CARGO_PKG_VERSION"))
-                .ok_or("versi berjalan tidak valid")?;
-            if usque_logic::update_available(running, &release) {
-                Ok(Some(release))
-            } else {
-                Ok(None)
-            }
-        })();
+        let result = check_latest_inner().map_err(|e| e.message_id());
         tx.send(OtaMsg::CheckDone(result));
     });
     rx
+}
+
+fn check_latest_inner() -> Result<Option<ReleaseInfo>, usque_logic::UpdateCheckError> {
+    use usque_logic::UpdateCheckError;
+    let agent = http_agent_timeout(Duration::from_secs(15));
+    let latest_url = usque_logic::latest_release_url();
+    let resp = with_one_retry(|| {
+        agent
+            .head(&latest_url)
+            .call()
+            .map_err(|e| classify_ureq_error(e, "rilis terbaru"))
+    })?;
+    let status = resp.status();
+    if let Some(e) = usque_logic::classify_update_http_status(status, "rilis terbaru") {
+        return Err(e);
+    }
+    // GitHub menjawab 302 ke .../releases/tag/vX.Y.Z. Tanpa
+    // redirect berarti belum ada rilis / respons tak dikenali.
+    let location = resp.header("Location").ok_or_else(|| {
+        UpdateCheckError::Invalid(format!(
+            "halaman rilis terbaru menjawab HTTP {status} tanpa redirect ke tag"
+        ))
+    })?;
+    let (tag, version) =
+        usque_logic::parse_latest_redirect_location(location).map_err(UpdateCheckError::Invalid)?;
+    let running = usque_logic::Version::parse(env!("CARGO_PKG_VERSION"))
+        .ok_or_else(|| UpdateCheckError::Invalid("versi berjalan tidak valid".to_string()))?;
+    if version <= running {
+        return Ok(None);
+    }
+    // Catatan rilis dari feed atom; gagal apa pun tidak menggagalkan
+    // cek — tampilkan versi + tautan rilis saja.
+    let notes = fetch_release_notes(&tag)
+        .unwrap_or_else(|| format!("Catatan rilis: {}", usque_logic::release_page_url(&tag)));
+    let mut release = usque_logic::release_info_from_tag(&tag, version, notes);
+    // Verifikasi keberadaan asset bentuk paket berjalan + SHA256
+    // pasangannya sebelum install ditawarkan.
+    let (form, _, _) = detect_form();
+    let (asset, sha_asset) =
+        usque_logic::pick_release_asset(&release, form).map_err(UpdateCheckError::Invalid)?;
+    let size = head_validated(&asset.url, &format!("asset {}", asset.name))?;
+    head_validated(&sha_asset.url, &format!("asset {}", sha_asset.name))?;
+    if let Some(size) = size {
+        if let Some(a) = release.assets.iter_mut().find(|a| a.name == asset.name) {
+            a.size = size;
+        }
+    }
+    Ok(Some(release))
+}
+
+/// Catatan rilis dari feed atom; None pada kegagalan apa pun.
+fn fetch_release_notes(tag: &str) -> Option<String> {
+    let resp = get_validated(&usque_logic::releases_atom_url()).ok()?;
+    let body = read_capped(resp, MAX_ATOM_BYTES).ok()?;
+    usque_logic::parse_atom_release_notes(&String::from_utf8_lossy(&body), tag)
 }
 
 fn update_dir() -> PathBuf {
@@ -514,12 +636,19 @@ fn prepare_update_inner(
     plan: &OtaPlan,
 ) -> Result<PathBuf, String> {
     let (asset, sha_asset) = usque_logic::pick_release_asset(release, plan.form)?;
-    tx.send(OtaMsg::Log(format!(
-        "update: mengunduh {} ({}) dari rilis {}",
-        asset.name,
-        usque_logic::format_bytes(asset.size),
-        release.tag
-    )));
+    tx.send(OtaMsg::Log(if asset.size > 0 {
+        format!(
+            "update: mengunduh {} ({}) dari rilis {}",
+            asset.name,
+            usque_logic::format_bytes(asset.size),
+            release.tag
+        )
+    } else {
+        format!(
+            "update: mengunduh {} dari rilis {}",
+            asset.name, release.tag
+        )
+    }));
     // Checksum dulu: tanpa SHA256 yang terbaca tidak ada unduhan
     // besar yang sia-sia, dan tidak ada yang dijalankan.
     let sha_resp = get_validated(&sha_asset.url)?;

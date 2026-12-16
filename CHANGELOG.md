@@ -5,6 +5,27 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-16
+
+### Fixed
+
+- Update check no longer uses the GitHub API. The unauthenticated
+  API is limited to 60 requests/hour per IP, and WARP egress is a
+  shared IP, so *Check for updates* failed with HTTP 403 in the
+  field even though a release existed. The latest version is now
+  read from the `releases/latest` page redirect, release notes
+  from the public Atom feed, and the deterministic release asset
+  names are verified with HEAD before install is offered.
+  Transient network failures (connection reset/timeout) are
+  retried once after 2 seconds, and failures now say what
+  actually happened (network problem vs GitHub rate limit on a
+  shared IP vs release/asset not found) instead of a raw status
+  code. SHA256 verification before install is unchanged, and
+  download URLs/redirects remain restricted to github.com plus
+  GitHub's asset hosts (including
+  `release-assets.githubusercontent.com`, the current redirect
+  target).
+
 ## [0.1.5] - 2026-12-16
 
 ### Added

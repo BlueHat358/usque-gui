@@ -62,9 +62,12 @@ pub use uninstall::{
     UninstallFacts, UninstallStep,
 };
 pub use update::{
-    download_url_allowed, installed_version_decision, instance_decision, instance_paths,
-    parse_latest_release, parse_sha256_file, pick_release_asset, sha256_hex, update_available,
-    InstalledVersionDecision, InstanceDecision, PackageForm, ReleaseAsset, ReleaseInfo, Version,
+    classify_update_http_status, deterministic_release_assets, download_url_allowed,
+    installed_version_decision, instance_decision, instance_paths, is_transient_network_error,
+    latest_release_url, parse_atom_release_notes, parse_latest_redirect_location,
+    parse_sha256_file, pick_release_asset, release_info_from_tag, release_page_url,
+    releases_atom_url, sha256_hex, update_available, InstalledVersionDecision, InstanceDecision,
+    PackageForm, ReleaseAsset, ReleaseInfo, UpdateCheckError, Version, GITHUB_REPO,
 };
 pub use watchdog::{
     backoff_secs, has_physical_default_route, is_traffic_stall, Watchdog, WatchdogAction,

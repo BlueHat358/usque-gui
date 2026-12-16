@@ -122,7 +122,10 @@ versi ini*, progress unduhan, verifikasi SHA256 terhadap checksum
 rilis sebelum apa pun diganti, lalu tombol *Restart sekarang*.
 Tidak perlu browser atau terminal, dan tidak ada yang terinstall
 tanpa klik kamu (periksa otomatis saat GUI dibuka bersifat
-opsional, bawaan mati, dan hanya memberi tahu).
+opsional, bawaan mati, dan hanya memberi tahu). Pemeriksaan ini
+tidak memakai API GitHub (kuota per IP tanpa auth habis di IP
+bersama seperti egress WARP): versi dibaca dari redirect
+`releases/latest` dan catatan dari feed atom.
 
 Selagi TUN terhubung, unduhan + verifikasi berjalan sambil kamu
 tetap online; install sesudahnya meminta konfirmasi karena TUN

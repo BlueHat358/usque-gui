@@ -157,7 +157,12 @@ pub struct ReleaseAsset {
     pub size: u64,
 }
 
-/// Rilis terbaru hasil parsing API GitHub.
+/// Rilis terbaru: versi dari redirect halaman rilis GitHub,
+/// catatan dari feed atom, asset dari pola nama deterministik.
+/// Sengaja TANPA api.github.com: API tanpa auth dibatasi
+/// 60 request/jam per IP dan egress WARP adalah IP bersama,
+/// sehingga cek update di lapangan kena HTTP 403 (16 Desember
+/// 2026) walau rilisnya ada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
     pub tag: String,
@@ -167,55 +172,313 @@ pub struct ReleaseInfo {
     pub assets: Vec<ReleaseAsset>,
 }
 
-/// Parse respons `GET /repos/{owner}/{repo}/releases/latest`.
-/// Tag wajib semver; asset tanpa nama/URL dibuang.
-pub fn parse_latest_release(json: &str) -> Result<ReleaseInfo, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("respons GitHub tidak valid: {e}"))?;
-    let tag = v
-        .get("tag_name")
-        .and_then(|t| t.as_str())
-        .ok_or("respons GitHub tanpa tag_name")?
-        .to_string();
-    let version = Version::parse(&tag).ok_or_else(|| format!("tag rilis bukan semver: {tag}"))?;
-    if v.get("draft").and_then(|d| d.as_bool()) == Some(true)
-        || v.get("prerelease").and_then(|d| d.as_bool()) == Some(true)
-    {
-        return Err(format!("rilis {tag} adalah draft/prerelease; dilewati"));
-    }
-    let name = v
-        .get("name")
-        .and_then(|n| n.as_str())
-        .unwrap_or(&tag)
-        .to_string();
-    let notes = v
-        .get("body")
-        .and_then(|b| b.as_str())
+/// Repo rilis resmi.
+pub const GITHUB_REPO: &str = "BlueHat358/usque-gui";
+
+/// Halaman "rilis terbaru" GitHub: menjawab redirect 302 ke
+/// `.../releases/tag/vX.Y.Z`. Halaman web biasa, bukan API
+/// berkuota.
+pub fn latest_release_url() -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases/latest")
+}
+
+/// Feed atom rilis (publik, tanpa kuota API) untuk catatan rilis.
+pub fn releases_atom_url() -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases.atom")
+}
+
+/// Halaman rilis satu tag.
+pub fn release_page_url(tag: &str) -> String {
+    format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}")
+}
+
+/// Parse header Location redirect `releases/latest` menjadi
+/// (tag, versi). Hanya menerima URL persis repo ini:
+/// `https://github.com/BlueHat358/usque-gui/releases/tag/vX.Y.Z`
+/// (query/fragment ditoleransi, path lain ditolak).
+pub fn parse_latest_redirect_location(location: &str) -> Result<(String, Version), String> {
+    let prefix = format!("https://github.com/{GITHUB_REPO}/releases/tag/");
+    let rest = location
+        .trim()
+        .strip_prefix(&prefix)
+        .ok_or_else(|| format!("redirect rilis tidak dikenali: {location}"))?;
+    let tag = rest
+        .split(['/', '?', '#'])
+        .next()
         .unwrap_or("")
+        .trim()
         .to_string();
+    if tag.is_empty() {
+        return Err(format!("redirect rilis tanpa tag: {location}"));
+    }
+    let version = Version::parse(&tag).ok_or_else(|| format!("tag rilis bukan semver: {tag}"))?;
+    Ok((tag, version))
+}
+
+/// Asset rilis dari pola nama deterministik workflow rilis:
+/// zip + AppImage, masing-masing dengan `.sha256`. Ukuran 0 =
+/// belum diketahui (diisi pemanggil dari HEAD bila bisa).
+pub fn deterministic_release_assets(version: Version) -> Vec<ReleaseAsset> {
+    let tag = format!("v{version}");
+    let names = [
+        format!("usque-gui-v{version}-linux-amd64.zip"),
+        format!("usque-gui-v{version}-x86_64.AppImage"),
+    ];
     let mut assets = Vec::new();
-    if let Some(arr) = v.get("assets").and_then(|a| a.as_array()) {
-        for a in arr {
-            let (Some(name), Some(url)) = (
-                a.get("name").and_then(|n| n.as_str()),
-                a.get("browser_download_url").and_then(|u| u.as_str()),
-            ) else {
-                continue;
-            };
+    for name in names {
+        for suffix in ["", ".sha256"] {
+            let full = format!("{name}{suffix}");
             assets.push(ReleaseAsset {
-                name: name.to_string(),
-                url: url.to_string(),
-                size: a.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
+                url: format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{full}"),
+                name: full,
+                size: 0,
             });
         }
     }
-    Ok(ReleaseInfo {
-        tag,
+    assets
+}
+
+/// ReleaseInfo dari tag hasil redirect + catatan (boleh kosong:
+/// pemanggil mengisi tautan rilis sebagai cadangan).
+pub fn release_info_from_tag(tag: &str, version: Version, notes: String) -> ReleaseInfo {
+    ReleaseInfo {
+        tag: tag.to_string(),
         version,
-        name,
+        name: format!("Usque GUI {tag}"),
         notes,
-        assets,
-    })
+        assets: deterministic_release_assets(version),
+    }
+}
+
+/// Ambil catatan rilis satu tag dari feed atom GitHub. Entri
+/// dicocokkan lewat tautan `.../releases/tag/<tag>`; isi HTML
+/// yang ter-escape di-decode dan tag-nya dibuang jadi teks polos
+/// ringkas. None bila entri/isi tidak ditemukan (cek update
+/// tidak boleh gagal hanya karena catatan).
+pub fn parse_atom_release_notes(atom: &str, tag: &str) -> Option<String> {
+    let marker = format!("/releases/tag/{tag}\"");
+    for entry in atom.split("<entry>").skip(1) {
+        let entry = entry.split("</entry>").next().unwrap_or(entry);
+        if !entry.contains(&marker) {
+            continue;
+        }
+        let title = extract_xml_text(entry, "title")
+            .map(|t| decode_entities(&t).trim().to_string())
+            .unwrap_or_default();
+        let body = extract_xml_text(entry, "content")
+            .map(|c| html_to_text(&decode_entities(&c)))
+            .unwrap_or_default();
+        let mut notes = String::new();
+        if !title.is_empty() {
+            notes.push_str(&title);
+        }
+        if !body.is_empty() {
+            if !notes.is_empty() {
+                notes.push_str("\n\n");
+            }
+            notes.push_str(&body);
+        }
+        if notes.trim().is_empty() {
+            return None;
+        }
+        const MAX_NOTES_CHARS: usize = 3000;
+        if notes.chars().count() > MAX_NOTES_CHARS {
+            notes = notes.chars().take(MAX_NOTES_CHARS).collect();
+            notes.push('…');
+        }
+        return Some(notes);
+    }
+    None
+}
+
+fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
+    // <tag ...>isi</tag> — atribut apa pun ditoleransi.
+    let open = format!("<{tag}");
+    let start = xml.find(&open)? + open.len();
+    let after = &xml[start..];
+    let gt = after.find('>')?;
+    if after[..gt].trim_end().ends_with('/') {
+        return None; // elemen kosong <tag/>
+    }
+    let inner = &after[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = inner.find(&close)?;
+    Some(inner[..end].to_string())
+}
+
+/// Decode entitas XML/HTML dasar + numerik desimal/heksadesimal.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse::<u32>().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// HTML -> teks polos ringkas: elemen blok jadi baris baru,
+/// tag lain dibuang, entitas tersisa di-decode, baris kosong
+/// beruntun diringkas.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let tail = &rest[lt..];
+        let Some(gt) = tail.find('>') else {
+            break;
+        };
+        let tag = tail[1..gt].trim().to_ascii_lowercase();
+        let name = tag
+            .trim_start_matches('/')
+            .split([' ', '/'])
+            .next()
+            .unwrap_or("");
+        if matches!(
+            name,
+            "br" | "p"
+                | "li"
+                | "ul"
+                | "ol"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "div"
+                | "tr"
+                | "pre"
+                | "blockquote"
+        ) {
+            out.push('\n');
+        }
+        rest = &tail[gt + 1..];
+    }
+    out.push_str(rest);
+    let decoded = decode_entities(&out);
+    let mut lines: Vec<&str> = Vec::new();
+    for line in decoded.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if lines.last().is_some_and(|l: &&str| !l.is_empty()) {
+                lines.push("");
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Klasifikasi kegagalan cek update agar pesannya jujur dan
+/// spesifik, bukan "status code 403" mentah.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckError {
+    /// Jaringan putus/sesaat (reset, timeout, DNS, …).
+    Network(String),
+    /// HTTP 403/429: kemungkinan batas GitHub untuk IP bersama.
+    RateLimited(u16),
+    /// HTTP 404: tidak ada rilis/asset yang dicari.
+    NotFound(String),
+    /// HTTP lain.
+    Http(u16),
+    /// Respons tidak dikenali.
+    Invalid(String),
+}
+
+impl UpdateCheckError {
+    /// Inti pesan tanpa awalan konteks, agar jalur unduh bisa
+    /// memakai klasifikasi yang sama dengan awalannya sendiri.
+    pub fn detail_id(&self) -> String {
+        match self {
+            UpdateCheckError::Network(detail) => format!(
+                "jaringan bermasalah ({detail}). Periksa koneksi lalu coba lagi."
+            ),
+            UpdateCheckError::RateLimited(status) => format!(
+                "GitHub menjawab HTTP {status}, kemungkinan batas permintaan                  untuk IP bersama (mis. egress WARP). Coba lagi nanti."
+            ),
+            UpdateCheckError::NotFound(what) => {
+                format!("{what} tidak ditemukan di GitHub.")
+            }
+            UpdateCheckError::Http(status) => {
+                format!("GitHub menjawab HTTP {status}. Coba lagi nanti.")
+            }
+            UpdateCheckError::Invalid(detail) => {
+                format!("respons GitHub tidak dikenali ({detail}).")
+            }
+        }
+    }
+
+    pub fn message_id(&self) -> String {
+        format!("cek update gagal: {}", self.detail_id())
+    }
+}
+
+/// Klasifikasi status HTTP cek update. None = status yang
+/// ditangani pemanggil (200/redirect).
+pub fn classify_update_http_status(status: u16, what: &str) -> Option<UpdateCheckError> {
+    match status {
+        200..=399 => None,
+        403 | 429 => Some(UpdateCheckError::RateLimited(status)),
+        404 => Some(UpdateCheckError::NotFound(what.to_string())),
+        other => Some(UpdateCheckError::Http(other)),
+    }
+}
+
+/// Kegagalan jaringan sesaat yang layak dicoba ulang sekali:
+/// reset/timeout/koneksi tertutup. DNS permanen dan TLS tidak.
+pub fn is_transient_network_error(detail: &str) -> bool {
+    let d = detail.to_ascii_lowercase();
+    [
+        "connection reset",
+        "reset by peer",
+        "timed out",
+        "timeout",
+        "connection closed",
+        "closed before",
+        "broken pipe",
+        "unexpected eof",
+        "os error 104",
+        "os error 110",
+    ]
+    .iter()
+    .any(|p| d.contains(p))
 }
 
 /// Apakah rilis lebih baru dari versi berjalan.
@@ -292,8 +555,11 @@ pub fn parse_sha256_file(text: &str, asset_name: &str) -> Result<String, String>
 }
 
 /// URL unduhan OTA hanya boleh https ke github.com /
-/// objects.githubusercontent.com (tujuan redirect asset GitHub).
-/// API dicek terpisah lewat konstanta endpoint pemanggil.
+/// host asset GitHub (objects/release-assets.githubusercontent.com,
+/// tujuan redirect unduhan rilis; diverifikasi live 16 Desember 2026
+/// redirect kini ke release-assets.githubusercontent.com).
+/// api.github.com sengaja tidak diizinkan: cek update tidak
+/// memakai API (kuota per IP bersama, lihat ReleaseInfo).
 pub fn download_url_allowed(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
@@ -303,7 +569,10 @@ pub fn download_url_allowed(url: &str) -> bool {
     if host.contains('@') || host.contains(':') {
         return false;
     }
-    matches!(host, "github.com" | "objects.githubusercontent.com")
+    matches!(
+        host,
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
 }
 
 /// SHA-256 murni (FIPS 180-4) untuk verifikasi asset OTA tanpa
@@ -496,39 +765,126 @@ mod tests {
         );
     }
 
-    const RELEASE_JSON: &str = r#"{
-      "tag_name": "v0.1.5",
-      "name": "Usque GUI v0.1.5",
-      "body": "Catatan rilis ringkas",
-      "draft": false,
-      "prerelease": false,
-      "assets": [
-        {"name":"usque-gui-v0.1.5-linux-amd64.zip","browser_download_url":"https://github.com/BlueHat358/usque-gui/releases/download/v0.1.5/usque-gui-v0.1.5-linux-amd64.zip","size":9332312},
-        {"name":"usque-gui-v0.1.5-linux-amd64.zip.sha256","browser_download_url":"https://github.com/BlueHat358/usque-gui/releases/download/v0.1.5/usque-gui-v0.1.5-linux-amd64.zip.sha256","size":110},
-        {"name":"usque-gui-v0.1.5-x86_64.AppImage","browser_download_url":"https://github.com/BlueHat358/usque-gui/releases/download/v0.1.5/usque-gui-v0.1.5-x86_64.AppImage","size":9558520},
-        {"name":"usque-gui-v0.1.5-x86_64.AppImage.sha256","browser_download_url":"https://github.com/BlueHat358/usque-gui/releases/download/v0.1.5/usque-gui-v0.1.5-x86_64.AppImage.sha256","size":115}
-      ]
-    }"#;
+    #[test]
+    fn redirect_location_parse() {
+        let (tag, version) = parse_latest_redirect_location(
+            "https://github.com/BlueHat358/usque-gui/releases/tag/v0.1.6",
+        )
+        .unwrap();
+        assert_eq!(tag, "v0.1.6");
+        assert_eq!(version, v("0.1.6"));
+        // Query/fragment ditoleransi.
+        assert!(parse_latest_redirect_location(
+            "https://github.com/BlueHat358/usque-gui/releases/tag/v0.1.6?x=1"
+        )
+        .is_ok());
+        // Repo/host/path lain ditolak.
+        assert!(parse_latest_redirect_location(
+            "https://github.com/OrangLain/usque-gui/releases/tag/v0.1.6"
+        )
+        .is_err());
+        assert!(parse_latest_redirect_location(
+            "https://github.com.evil.example/BlueHat358/usque-gui/releases/tag/v0.1.6"
+        )
+        .is_err());
+        assert!(parse_latest_redirect_location("https://github.com/BlueHat358/usque-gui").is_err());
+        assert!(parse_latest_redirect_location(
+            "https://github.com/BlueHat358/usque-gui/releases/tag/bukan-semver"
+        )
+        .is_err());
+    }
 
     #[test]
-    fn release_parse_and_asset_pick() {
-        let rel = parse_latest_release(RELEASE_JSON).unwrap();
-        assert_eq!(rel.version, v("0.1.5"));
-        assert!(update_available(v("0.1.4"), &rel));
-        assert!(!update_available(v("0.1.5"), &rel));
+    fn deterministic_assets_and_pick() {
+        let rel = release_info_from_tag("v0.1.6", v("0.1.6"), "catatan".to_string());
+        assert!(update_available(v("0.1.5"), &rel));
+        assert!(!update_available(v("0.1.6"), &rel));
         let (app, sha) = pick_release_asset(&rel, PackageForm::AppImage).unwrap();
-        assert!(app.name.ends_with(".AppImage"));
-        assert_eq!(sha.name, format!("{}.sha256", app.name));
-        let (zip, _) = pick_release_asset(&rel, PackageForm::Installed).unwrap();
-        assert!(zip.name.ends_with("-linux-amd64.zip"));
+        assert_eq!(app.name, "usque-gui-v0.1.6-x86_64.AppImage");
+        assert_eq!(
+            app.url,
+            "https://github.com/BlueHat358/usque-gui/releases/download/v0.1.6/\
+             usque-gui-v0.1.6-x86_64.AppImage"
+        );
+        assert_eq!(sha.name, "usque-gui-v0.1.6-x86_64.AppImage.sha256");
+        let (zip, zip_sha) = pick_release_asset(&rel, PackageForm::Installed).unwrap();
+        assert_eq!(zip.name, "usque-gui-v0.1.6-linux-amd64.zip");
+        assert_eq!(zip_sha.name, "usque-gui-v0.1.6-linux-amd64.zip.sha256");
         let (zip2, _) = pick_release_asset(&rel, PackageForm::Zip).unwrap();
         assert_eq!(zip, zip2);
+        for asset in &rel.assets {
+            assert!(download_url_allowed(&asset.url), "{}", asset.url);
+        }
         // Tanpa asset sha256: tolak.
         let mut no_sha = rel.clone();
         no_sha.assets.retain(|a| !a.name.ends_with(".sha256"));
         assert!(pick_release_asset(&no_sha, PackageForm::AppImage).is_err());
-        assert!(parse_latest_release("{}").is_err());
-        assert!(parse_latest_release("bukan json").is_err());
+    }
+
+    const RELEASES_ATOM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.6</id>
+    <link rel="alternate" type="text/html" href="https://github.com/BlueHat358/usque-gui/releases/tag/v0.1.6"/>
+    <title>v0.1.6</title>
+    <content type="html">&lt;h3&gt;Fixed&lt;/h3&gt;
+&lt;ul&gt;&lt;li&gt;Cek update tanpa API GitHub &amp;amp; tanpa kuota.&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.1.5</id>
+    <link rel="alternate" type="text/html" href="https://github.com/BlueHat358/usque-gui/releases/tag/v0.1.5"/>
+    <title>v0.1.5</title>
+    <content type="html">&lt;p&gt;Catatan lama&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+    #[test]
+    fn atom_notes_parse() {
+        let notes = parse_atom_release_notes(RELEASES_ATOM, "v0.1.6").unwrap();
+        assert!(notes.contains("v0.1.6"), "{notes}");
+        assert!(notes.contains("Fixed"), "{notes}");
+        assert!(
+            notes.contains("Cek update tanpa API GitHub & tanpa kuota."),
+            "{notes}"
+        );
+        assert!(!notes.contains("Catatan lama"), "{notes}");
+        assert!(!notes.contains('<'), "tag HTML harus hilang: {notes}");
+        // Tag tidak ada di feed / feed rusak: None, bukan error.
+        assert_eq!(parse_atom_release_notes(RELEASES_ATOM, "v9.9.9"), None);
+        assert_eq!(parse_atom_release_notes("bukan xml", "v0.1.6"), None);
+    }
+
+    #[test]
+    fn update_error_classification() {
+        assert_eq!(classify_update_http_status(200, "rilis"), None);
+        assert_eq!(classify_update_http_status(302, "rilis"), None);
+        // Kasus lapangan: 403 dari IP bersama WARP.
+        let e = classify_update_http_status(403, "rilis").unwrap();
+        assert_eq!(e, UpdateCheckError::RateLimited(403));
+        assert!(e.message_id().contains("batas"), "{}", e.message_id());
+        assert_eq!(
+            classify_update_http_status(429, "rilis"),
+            Some(UpdateCheckError::RateLimited(429))
+        );
+        let e = classify_update_http_status(404, "rilis terbaru").unwrap();
+        assert!(
+            e.message_id().contains("tidak ditemukan"),
+            "{}",
+            e.message_id()
+        );
+        assert_eq!(
+            classify_update_http_status(500, "rilis"),
+            Some(UpdateCheckError::Http(500))
+        );
+        // Reset sesaat layak retry sekali; DNS/TLS tidak.
+        assert!(is_transient_network_error(
+            "tls connection init failed: Connection reset by peer (os error 104)"
+        ));
+        assert!(is_transient_network_error("operation timed out"));
+        assert!(!is_transient_network_error("dns error: failed to lookup"));
+        assert!(!is_transient_network_error("invalid certificate"));
+        let e = UpdateCheckError::Network("connection reset".to_string());
+        assert!(e.message_id().contains("jaringan"), "{}", e.message_id());
     }
 
     #[test]
@@ -576,6 +932,13 @@ mod tests {
         ));
         assert!(download_url_allowed(
             "https://objects.githubusercontent.com/github-production-release-asset/x"
+        ));
+        // Host redirect asset GitHub saat ini (live 16 Des 2026).
+        assert!(download_url_allowed(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/x"
+        ));
+        assert!(!download_url_allowed(
+            "https://release-assets.githubusercontent.com.evil.example/x"
         ));
         assert!(!download_url_allowed("http://github.com/x"));
         assert!(!download_url_allowed("https://github.com.evil.example/x"));
