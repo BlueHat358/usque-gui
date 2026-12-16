@@ -70,6 +70,12 @@ pub struct Response {
     pub state: String,
     pub stage: String,
     pub message: String,
+    /// Versi helper terpasang (F27): GUI membandingkannya dengan
+    /// versi paket berjalan agar beda versi tidak diam-diam.
+    /// Helper lama tidak mengirim field ini; GUI membaca default
+    /// kosong = versi tidak tercatat.
+    #[serde(default)]
+    pub version: String,
 }
 
 impl Response {
@@ -79,6 +85,7 @@ impl Response {
             state: state.as_str().to_string(),
             stage: stage.to_string(),
             message: message.into(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
     pub fn to_json_line(&self) -> String {

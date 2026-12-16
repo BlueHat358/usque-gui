@@ -1,8 +1,11 @@
 mod app;
 mod core_proc;
+mod embedded_payload;
 mod helper_client;
 mod install_staging;
+mod ota;
 mod paths;
+mod single_instance;
 mod system_proxy;
 mod trace_client;
 mod tray;
@@ -24,6 +27,10 @@ Pemakaian:
                        handler callback enrollment Zero Trust
                        (dipanggil browser lewat scheme
                        com.cloudflare.warp://; bukan untuk manual)
+
+Instance tunggal: membuka usque-gui lagi saat GUI sudah berjalan
+menampilkan jendela instance yang ada lalu keluar (tidak membuat
+GUI/tray kedua).
 
 Catatan: --stop/--status hanya untuk TUN helper. Mode Proxy tidak
 punya daemon: proxy berhenti saat proses GUI ditutup. Menutup jendela
@@ -106,6 +113,33 @@ fn main() -> eframe::Result<()> {
         std::env::remove_var("WAYLAND_SOCKET");
     }
 
+    // Single-instance (F27 Bug 3): instance kedua menampilkan
+    // jendela instance pertama lalu keluar. Token ZT yang membuka
+    // GUI diteruskan ke instance berjalan, bukan GUI kedua.
+    // Restart sesudah OTA menunggu kunci instance lama lepas.
+    let restart_wait = matches!(
+        std::env::var("USQUE_INSTANCE_RESTART").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    let pending = match &zt_initial {
+        Some((host, token)) => single_instance::InstanceCmd::ZtToken {
+            host: host.clone(),
+            token: token.clone(),
+        },
+        None => single_instance::InstanceCmd::Show,
+    };
+    let (instance_guard, instance_rx) = match single_instance::acquire(pending, restart_wait) {
+        Ok(single_instance::InstanceOutcome::Primary { guard, rx }) => (Some(guard), Some(rx)),
+        Ok(single_instance::InstanceOutcome::Secondary) => {
+            eprintln!("Usque GUI sudah berjalan; jendelanya ditampilkan, instance ini keluar.");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Usque")
@@ -118,7 +152,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |_cc| {
             Ok(Box::new(app::UsqueApp::with_backend_zt(
-                decision, zt_initial,
+                decision,
+                zt_initial,
+                instance_guard,
+                instance_rx,
             )))
         }),
     )

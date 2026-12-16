@@ -133,6 +133,34 @@ mkdir -p dist && cp target/release/usque-gui target/release/usque-helper usque-c
    *Get token*, log in in the browser, approve opening Usque GUI,
    then press *Register*.
 
+## Updates
+
+Settings > *Update* checks the latest GitHub release from inside
+the app: version + release notes, *Install update* or *Stay on
+this version*, download progress, SHA256 verification against the
+release checksum before anything is replaced, then a *Restart
+now* button. No browser or terminal needed, and nothing installs
+without your click (the optional automatic check on startup is
+off by default and only notifies).
+
+While TUN is connected, the download + verification run while you
+stay online; installing then asks for confirmation because TUN is
+disconnected briefly: disconnect with verified cleanup, update
+components + GUI, reconnect the same profile automatically, and
+report each stage. Installed components are never updated in the
+middle of an active TUN session — the helper holds session state
+and the recovery journal, restarting it risks cleanup orphans,
+and the running core would stay on the old version until
+reconnect. *Update GUI only, components later* is available as a
+secondary option; the leftover-components notice stays until you
+update them with TUN disconnected. Restarting the GUI alone never
+drops TUN: the helper daemon keeps the session and the new GUI
+adopts it.
+
+If you instead download a newer package manually and run it
+directly, the home screen detects that the installed helper/core
+are older and offers *Update installed components*.
+
 ## Architecture
 
 ```

@@ -15,9 +15,17 @@ pub fn script_candidates(exe_dir: Option<&Path>, cwd: &Path, script_name: &str) 
     let mut out = Vec::new();
     if let Some(dir) = exe_dir {
         out.push(dir.join("../share/usque-gui/scripts").join(script_name));
+        // GUI terpasang di /usr/lib/usque-gui: share ada di
+        // /usr/share/usque-gui (dua tingkat ke atas). Tanpa ini
+        // uninstall dari GUI terpasang tidak menemukan skrip
+        // (laporan lapangan 16 Desember 2026).
+        out.push(dir.join("../../share/usque-gui/scripts").join(script_name));
         out.push(dir.join("../scripts").join(script_name));
         out.push(dir.join("scripts").join(script_name));
     }
+    // Salinan skrip yang dipasang install ke share sistem.
+    out.push(PathBuf::from("/usr/share/usque-gui/scripts").join(script_name));
+    out.push(PathBuf::from("/usr/local/share/usque-gui/scripts").join(script_name));
     out.push(cwd.join("scripts").join(script_name));
     out
 }
@@ -34,6 +42,7 @@ pub fn artifact_candidates(exe_dir: Option<&Path>, cwd: &Path) -> Vec<PathBuf> {
         out.push(dir.join("../lib/usque-gui"));
         out.push(dir.join("../dist"));
     }
+    out.push(PathBuf::from("/usr/lib/usque-gui"));
     out.push(cwd.join("dist"));
     out
 }
@@ -473,6 +482,34 @@ mod tests {
         assert_eq!(
             pick_artifact_dir(artifact_candidates(Some(exe_dir), cwd), &exists),
             Some(PathBuf::from("/usr/bin/../lib/usque-gui"))
+        );
+    }
+
+    #[test]
+    fn installed_gui_layout_finds_share_scripts() {
+        // Laporan lapangan 16 Desember 2026: GUI terpasang di
+        // /usr/lib/usque-gui, skrip di /usr/share/usque-gui/scripts.
+        // Discovery lama hanya mencoba ../share (= /usr/lib/share)
+        // sehingga uninstall gagal "skrip tidak ditemukan".
+        let exe_dir = Path::new("/usr/lib/usque-gui");
+        let cwd = Path::new("/home/u");
+        let files: HashSet<PathBuf> = [
+            PathBuf::from("/usr/share/usque-gui/scripts/uninstall-helper-dev.sh"),
+            PathBuf::from("/usr/lib/usque-gui/usque-helper"),
+            PathBuf::from("/usr/lib/usque-gui/usque-core"),
+        ]
+        .into_iter()
+        .collect();
+        let exists = exists_in(files);
+        assert!(pick_existing(
+            script_candidates(Some(exe_dir), cwd, "uninstall-helper-dev.sh"),
+            &exists
+        )
+        .is_some());
+        // Artifact = folder exe sendiri (helper+core sibling).
+        assert_eq!(
+            pick_artifact_dir(artifact_candidates(Some(exe_dir), cwd), &exists),
+            Some(PathBuf::from("/usr/lib/usque-gui"))
         );
     }
 

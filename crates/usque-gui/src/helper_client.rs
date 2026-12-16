@@ -157,6 +157,9 @@ pub struct HelperResponse {
     pub stage: String,
     #[serde(default)]
     pub message: String,
+    /// Versi helper terpasang (F27); kosong dari helper lama.
+    #[serde(default)]
+    pub version: String,
 }
 
 impl HelperResponse {

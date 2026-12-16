@@ -17,6 +17,7 @@ pub mod trace;
 pub mod traffic;
 pub mod tray;
 pub mod uninstall;
+pub mod update;
 pub mod watchdog;
 pub mod wizard;
 pub mod zt_callback;
@@ -59,6 +60,11 @@ pub use traffic::{
 pub use uninstall::{
     plan_uninstall, uninstall_confirmation_text, uninstall_removed_paths, uninstall_summary,
     UninstallFacts, UninstallStep,
+};
+pub use update::{
+    download_url_allowed, installed_version_decision, instance_decision, instance_paths,
+    parse_latest_release, parse_sha256_file, pick_release_asset, sha256_hex, update_available,
+    InstalledVersionDecision, InstanceDecision, PackageForm, ReleaseAsset, ReleaseInfo, Version,
 };
 pub use watchdog::{
     backoff_secs, has_physical_default_route, is_traffic_stall, Watchdog, WatchdogAction,

@@ -28,6 +28,7 @@ RULE="/etc/polkit-1/rules.d/49-usque-gui.rules"
 ZT_DESKTOP="/usr/share/applications/usque-gui-zt.desktop"
 DESKTOP="/usr/share/applications/usque-gui.desktop"
 LIBDIR="/usr/lib/usque-gui"
+SHARE_DIR="/usr/share/usque-gui"
 GUI_LINK="/usr/local/bin/usque-gui"
 CORE_LINK="/usr/local/bin/usque-core"
 HELPER_LINK="/usr/local/bin/usque-helper"
@@ -59,7 +60,8 @@ FUNGSI
   polkit, rule polkit tanpa-prompt (F20), handler callback Zero Trust
   sistem dan per-user, entri menu + ikon, /usr/lib/usque-gui (termasuk
   core terpasang usque-core), /usr/local/bin/usque-core,
-  /usr/local/bin/usque-helper, symlink /usr/local/bin/usque-gui, cache
+  /usr/local/bin/usque-helper, symlink /usr/local/bin/usque-gui,
+  /usr/share/usque-gui (skrip+packaging+VERSION), cache
   staging ~/.cache/usque-gui, dan file state callback (zt-pending.json,
   zt-token.txt, gui.lock), lalu systemctl daemon-reload. Sesudah uninstall,
   otorisasi TUN tanpa password ikut hilang (privilege sekali-pasang dicabut).
@@ -173,6 +175,10 @@ if [ -d "$LIBDIR" ]; then
   rm -rf "$LIBDIR"
   echo "hapus: $LIBDIR"
 fi
+if [ -d "$SHARE_DIR" ]; then
+  rm -rf "$SHARE_DIR"
+  echo "hapus: $SHARE_DIR"
+fi
 # Core/helper terpasang di /usr/local/bin (jalur TUN memakai core
 # terpasang root-owned): cabut juga bila ada.
 rm -f "$CORE_LINK" && echo "hapus: $CORE_LINK"
@@ -244,6 +250,7 @@ check_gone "$RULE"
 check_gone "$ZT_DESKTOP"
 check_gone "$DESKTOP"
 check_gone "$LIBDIR"
+check_gone "$SHARE_DIR"
 check_gone "$CORE_LINK"
 check_gone "$HELPER_LINK"
 if [ -L "$GUI_LINK" ] && [ "$(readlink "$GUI_LINK")" = "/usr/lib/usque-gui/usque-gui" ]; then

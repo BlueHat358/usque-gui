@@ -1,6 +1,8 @@
 use crate::core_proc::{run_once, CoreMsg, CoreProc, WakeTx};
 use crate::helper_client::{map_helper_state, HelperClient, HelperOutcome, StartTunParams};
+use crate::ota::{OtaMsg, OtaPlan, OtaPrepared};
 use crate::paths;
+use crate::single_instance::{InstanceCmd, InstanceGuard};
 use crate::system_proxy::{ApplyOutcome, SystemProxyManager, SystemRunner};
 use crate::trace_client::{
     fetch_trace_direct, fetch_trace_latency, fetch_trace_via_proxy, fetch_trace_via_proxy_retry,
@@ -236,6 +238,30 @@ pub struct UsqueApp {
     zt_from_callback: bool,
     /// Nama akun pertama di wizard.
     wizard_account_name: String,
+    // Single-instance (F27 Bug 3): guard flock+socket + perintah
+    // instance kedua ("show"/token ZT).
+    instance_guard: Option<InstanceGuard>,
+    instance_rx: Option<Receiver<InstanceCmd>>,
+    // Versi komponen terpasang (F27 Bug 1): file VERSION dan/atau
+    // status helper.
+    installed_version: Option<usque_logic::Version>,
+    helper_version: Option<usque_logic::Version>,
+    helper_version_rx: Option<Receiver<Option<usque_logic::Version>>>,
+    // Update OTA (F27).
+    update_rx: Option<Receiver<OtaMsg>>,
+    update_check_manual: bool,
+    update_auto_checked: bool,
+    update_status: Option<String>,
+    update_release: Option<usque_logic::ReleaseInfo>,
+    update_progress: Option<(u64, u64)>,
+    update_installing: bool,
+    update_installed: Option<crate::ota::OtaInstalled>,
+    update_prepared: Option<OtaPrepared>,
+    update_preparing: bool,
+    update_auto_install: Option<bool>,
+    update_pending_prepared: Option<OtaPrepared>,
+    update_reconnect_watch: bool,
+    update_reconnect_after: bool,
     screen: Screen,
     mode: Mode,
     core: Option<CoreProc>,
@@ -552,6 +578,25 @@ impl UsqueApp {
             last_connect_error: None,
             enroll_applying: false,
             pending_connect_after_enroll: false,
+            instance_guard: None,
+            instance_rx: None,
+            installed_version: read_installed_version_file(),
+            helper_version: None,
+            helper_version_rx: spawn_helper_version_query(),
+            update_rx: None,
+            update_check_manual: false,
+            update_auto_checked: false,
+            update_status: None,
+            update_release: None,
+            update_progress: None,
+            update_installing: false,
+            update_installed: None,
+            update_prepared: None,
+            update_preparing: false,
+            update_auto_install: None,
+            update_pending_prepared: None,
+            update_reconnect_watch: false,
+            update_reconnect_after: false,
             zt_last_token_hash: None,
             wizard_jwt_text: String::new(),
             wizard_team_domain: String::new(),
@@ -670,32 +715,67 @@ impl UsqueApp {
     pub fn with_backend_zt(
         decision: BackendDecision,
         zt_callback: Option<(String, String)>,
+        instance_guard: Option<InstanceGuard>,
+        instance_rx: Option<Receiver<InstanceCmd>>,
     ) -> Self {
         let mut app = Self::new_with_backend(decision.backend);
+        app.instance_guard = instance_guard;
+        app.instance_rx = instance_rx;
         app.push_log_debug(backend_log_id(&decision).into());
         zt_handler::write_gui_lock();
         if let Some((host, token)) = zt_callback {
-            let len = token.chars().count();
-            if app.wizard_active {
-                app.identity_method = IdentityMethod::ZeroTrust;
-                app.wizard_team_domain = host;
-                app.wizard_jwt_text = token;
-                app.zt_context = ZtContext::Wizard;
-            } else {
-                app.screen = Screen::Accounts;
-                app.new_account_method = IdentityMethod::ZeroTrust;
-                app.new_account_team_domain = host;
-                app.new_account_jwt = token;
-                app.zt_context = ZtContext::Accounts;
-            }
-            app.zt_from_callback = true;
-            app.zt_focus_register = true;
-            app.notice = Some("Token diterima dari callback — klik Register".into());
-            app.push_log(format!("token callback diterima ({len} karakter)"));
-            zt_handler::clear_zt_files();
+            app.apply_zt_callback_initial(host, token);
         }
         app
     }
+
+    /// Isi token callback Zero Trust ke form yang relevan (wizard
+    /// bila aktif, selain itu layar Akun & Profil). Dipakai start
+    /// handler maupun token yang diteruskan instance kedua.
+    fn apply_zt_callback_initial(&mut self, host: String, token: String) {
+        let len = token.chars().count();
+        if self.wizard_active {
+            self.identity_method = IdentityMethod::ZeroTrust;
+            self.wizard_team_domain = host;
+            self.wizard_jwt_text = token;
+            self.zt_context = ZtContext::Wizard;
+        } else {
+            self.screen = Screen::Accounts;
+            self.new_account_method = IdentityMethod::ZeroTrust;
+            self.new_account_team_domain = host;
+            self.new_account_jwt = token;
+            self.zt_context = ZtContext::Accounts;
+        }
+        self.zt_from_callback = true;
+        self.zt_focus_register = true;
+        self.notice = Some("Token diterima dari callback — klik Register".into());
+        self.push_log(format!("token callback diterima ({len} karakter)"));
+        zt_handler::clear_zt_files();
+    }
+}
+
+/// Versi komponen terpasang dari file VERSION yang ditulis skrip
+/// install (F27 Bug 1). Instalasi lama belum punya file ini.
+fn read_installed_version_file() -> Option<usque_logic::Version> {
+    let text = std::fs::read_to_string("/usr/lib/usque-gui/VERSION").ok()?;
+    usque_logic::Version::parse(&text)
+}
+
+/// Tanya versi helper terpasang lewat status socket (thread latar,
+/// hanya bila socket ada). Helper lama tidak mengirim versi.
+fn spawn_helper_version_query() -> Option<Receiver<Option<usque_logic::Version>>> {
+    if !crate::helper_client::default_socket_path().exists() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let version = crate::helper_client::HelperClient::from_env()
+            .status()
+            .ok()
+            .and_then(|r| usque_logic::Version::parse(&r.version));
+        let _ = tx.send(version);
+    });
+    Some(rx)
 }
 
 fn load_settings() -> Settings {
@@ -1370,12 +1450,10 @@ impl UsqueApp {
         self.push_log("wizard dijalankan lagi atas permintaan user".into());
     }
 
-    /// Cari skrip install + folder artifact untuk tombol install
-    /// wizard. Discovery murni di usque_logic::install_paths
-    /// melayani layout zip (dist + ../scripts), AppImage
-    /// (usr/bin + ../lib/usque-gui + ../share/usque-gui/scripts),
-    /// dan instalasi sistem (/usr).
-    fn wizard_install_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    /// Cari skrip install + folder artifact untuk tombol install.
+    /// Keduanya opsional terpisah: skrip hilang ditutup sematan
+    /// binary (F27 Bug 2), artifact helper/core tetap wajib ada.
+    fn wizard_install_paths() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|p| p.to_path_buf()));
@@ -1384,41 +1462,89 @@ impl UsqueApp {
         let script = usque_logic::pick_existing(
             usque_logic::script_candidates(exe_dir.as_deref(), &cwd, "install-helper-dev.sh"),
             &exists,
-        )?;
+        );
         let dist = usque_logic::pick_artifact_dir(
             usque_logic::artifact_candidates(exe_dir.as_deref(), &cwd),
             &exists,
-        )?;
-        Some((script, dist))
+        );
+        (script, dist)
+    }
+
+    /// Apakah komponen helper terpasang di sistem (socket hidup
+    /// atau binary helper terpasang ada).
+    fn helper_installed() -> bool {
+        crate::helper_client::default_socket_path().exists()
+            || std::path::Path::new("/usr/lib/usque-gui/usque-helper").exists()
+    }
+
+    /// Keputusan beda versi paket berjalan vs komponen terpasang
+    /// (F27 Bug 1).
+    fn installed_version_decision(&self) -> usque_logic::InstalledVersionDecision {
+        let running = usque_logic::Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(
+            usque_logic::Version {
+                major: 0,
+                minor: 0,
+                patch: 0,
+            },
+        );
+        let exe = std::env::current_exe().unwrap_or_default();
+        let exe_canon = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let exe_s = exe_canon.to_string_lossy();
+        let running_is_installed_gui = exe_s.starts_with("/usr/lib/usque-gui/")
+            || exe_s.starts_with("/usr/bin/")
+            || exe_s.starts_with("/usr/local/bin/");
+        usque_logic::installed_version_decision(
+            running,
+            self.installed_version.or(self.helper_version),
+            Self::helper_installed(),
+            running_is_installed_gui,
+        )
     }
 
     fn wizard_install_helper(&mut self) {
         if self.wizard_install_rx.is_some() {
             return;
         }
-        let Some((script, dist)) = Self::wizard_install_paths() else {
+        let (script, dist) = Self::wizard_install_paths();
+        let Some(dist) = dist else {
             self.notice = Some(
-                "Skrip install tidak ditemukan di paket ini. Install manual: sudo bash scripts/install-helper-dev.sh ./dist"
+                "Binary helper/core tidak ditemukan di dekat GUI ini, jadi TUN belum bisa                  dipasang dari sini. Jalankan paket AppImage/zip resmi Usque GUI, lalu                  pasang helper dari wizard/Beranda (password sekali)."
                     .into(),
             );
             return;
+        };
+        let gui_exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.notice = Some(format!("path exe GUI tidak diketahui: {e}"));
+                return;
+            }
         };
         let (tx, rx) = std::sync::mpsc::channel::<WizardInstallMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
         self.wizard_install_rx = Some(rx);
         self.push_log(format!(
-            "wizard: install helper via pkexec ({} {})",
-            script.display(),
+            "install helper via pkexec (skrip: {}, artifact: {})",
+            script
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "sematan binary".to_string()),
             dist.display()
         ));
         std::thread::spawn(move || {
             // Stage payload ke direktori reguler di luar mount
             // AppImage: mount FUSE privat user, root pkexec tidak
             // bisa membaca skrip di /tmp/.mount* (exit 126).
-            let staging = match crate::install_staging::stage_install_payload(&script, &dist) {
-                Ok(root) => {
+            // Dua lapis: paket di disk, lalu sematan binary.
+            let staging = match crate::install_staging::stage_install_payload_auto(
+                script.as_deref(),
+                Some(&dist),
+                &gui_exe,
+                env!("CARGO_PKG_VERSION"),
+            ) {
+                Ok((root, source)) => {
                     tx.send(WizardInstallMsg::Log(format!(
-                        "payload install di-stage ke {}",
+                        "payload install di-stage ke {} (sumber: {source})",
                         root.display()
                     )));
                     root
@@ -1475,8 +1601,12 @@ impl UsqueApp {
                 WizardInstallMsg::Log(line) => self.push_log_debug(format!("install: {line}")),
                 WizardInstallMsg::Done(Ok(())) => {
                     keep = false;
+                    self.installed_version = read_installed_version_file();
                     if crate::helper_client::default_socket_path().exists() {
-                        self.push_log("wizard: helper terpasang, socket tersedia".into());
+                        self.push_log(format!(
+                            "helper terpasang (komponen v{}), socket tersedia",
+                            env!("CARGO_PKG_VERSION")
+                        ));
                         self.notice = Some("Helper terpasang. Mode TUN siap dipakai.".into());
                     } else {
                         self.notice = Some(
@@ -2744,6 +2874,9 @@ impl UsqueApp {
     }
 
     fn start_uninstall(&mut self) {
+        // Skrip uninstall selalu tersedia: discovery di disk atau
+        // sematan binary (F27 Bug 2). Tidak ada lagi jalan buntu
+        // "jalankan manual" dari GUI terpasang.
         let script = Self::uninstall_script_path();
         let facts = UninstallFacts {
             session_active: self.core.is_some()
@@ -2755,12 +2888,14 @@ impl UsqueApp {
                         | usque_logic::State::Disconnecting
                         | usque_logic::State::CleanupFailed { .. }
                 ),
-            script_available: script.is_some(),
+            script_available: true,
             delete_config: self.uninstall_delete_config,
         };
         let Some(plan) = plan_uninstall(&facts) else {
+            // Tidak tercapai selama sematan ada; pesan manual hanya
+            // bila kedua lapis gagal, dengan path absolut benar.
             self.notice = Some(
-                "Skrip uninstall tidak ditemukan di paket ini. Jalankan manual:                  sudo bash scripts/uninstall-helper-dev.sh --yes"
+                "Skrip uninstall tidak tersedia. Jalankan manual:                  sudo bash /usr/share/usque-gui/scripts/uninstall-helper-dev.sh --yes"
                     .into(),
             );
             return;
@@ -2782,33 +2917,39 @@ impl UsqueApp {
             self.uninstall_pending = true;
             self.disconnect();
         } else {
-            self.run_uninstall_script(script.expect("plan ada berarti skrip ada"));
+            self.run_uninstall_script(script);
         }
     }
 
-    fn run_uninstall_script(&mut self, script: std::path::PathBuf) {
+    fn run_uninstall_script(&mut self, script: Option<std::path::PathBuf>) {
         let (tx, rx) = std::sync::mpsc::channel::<WizardInstallMsg>();
         let tx = WakeTx::new(tx, self.wake_ctx());
         self.uninstall_rx = Some(rx);
         self.push_log(format!(
             "uninstall: menjalankan skrip via pkexec ({})",
-            script.display()
+            script
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "sematan binary".to_string())
         ));
         std::thread::spawn(move || {
             // Stage skrip uninstall ke direktori reguler di luar
             // mount AppImage agar root pkexec bisa membacanya.
-            let staging = match crate::install_staging::stage_uninstall_payload(&script) {
-                Ok(root) => {
+            // Dua lapis: disk, lalu sematan binary (selalu ada).
+            let staging = match crate::install_staging::stage_uninstall_payload_auto(
+                script.as_deref(),
+            ) {
+                Ok((root, source)) => {
                     tx.send(WizardInstallMsg::Log(format!(
-                        "payload uninstall di-stage ke {}",
+                        "payload uninstall di-stage ke {} (sumber: {source})",
                         root.display()
                     )));
                     root
                 }
                 Err(e) => {
                     tx.send(WizardInstallMsg::Done(Err(format!(
-                        "staging payload uninstall gagal: {e}"
-                    ))));
+                            "staging payload uninstall gagal: {e}. Jalankan manual:                              sudo bash /usr/share/usque-gui/scripts/uninstall-helper-dev.sh --yes"
+                        ))));
                     return;
                 }
             };
@@ -2852,14 +2993,8 @@ impl UsqueApp {
                 && !self.tun_session_active()
             {
                 self.uninstall_pending = false;
-                if let Some(script) = Self::uninstall_script_path() {
-                    self.run_uninstall_script(script);
-                } else {
-                    self.notice = Some(
-                        "Skrip uninstall tidak ditemukan. Jalankan manual:                          sudo bash scripts/uninstall-helper-dev.sh --yes"
-                            .into(),
-                    );
-                }
+                let script = Self::uninstall_script_path();
+                self.run_uninstall_script(script);
             } else if matches!(self.state, usque_logic::State::CleanupFailed { .. }) {
                 self.uninstall_pending = false;
                 self.push_log_error(
@@ -2924,6 +3059,8 @@ impl UsqueApp {
                             " Config dan akun WARP tersimpan tetap ada di ~/.config/usque-gui.",
                         );
                     }
+                    self.installed_version = None;
+                    self.helper_version = None;
                     self.push_log(summary.clone());
                     self.uninstall_done = Some(summary);
                 }
@@ -2952,8 +3089,379 @@ impl UsqueApp {
         )
     }
 
+    /// Perintah instance kedua (F27 Bug 3): tampilkan jendela, atau
+    /// isi token ZT yang diteruskan handler.
+    fn poll_instance(&mut self, ctx: &egui::Context) {
+        let mut cmds = Vec::new();
+        if let Some(rx) = &self.instance_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                InstanceCmd::Show => {
+                    self.push_log_debug(
+                        "instance kedua meminta jendela ditampilkan; tidak membuat GUI/tray baru"
+                            .into(),
+                    );
+                    self.show_window(ctx);
+                }
+                InstanceCmd::ZtToken { host, token } => {
+                    self.apply_zt_callback_initial(host, token);
+                    self.show_window(ctx);
+                }
+            }
+        }
+        // Versi helper dari status socket (sekali saat start).
+        if let Some(rx) = &self.helper_version_rx {
+            if let Ok(version) = rx.try_recv() {
+                self.helper_version = version;
+                self.helper_version_rx = None;
+            }
+        }
+    }
+
+    /// TUN sedang aktif (sesi helper berjalan)?
+    fn tun_active(&self) -> bool {
+        self.tun_session_active() && !matches!(self.state, usque_logic::State::CleanupFailed { .. })
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_rx.is_some() || self.update_installing {
+            return;
+        }
+        self.update_check_manual = manual;
+        self.update_status = Some("Memeriksa update ke GitHub…".into());
+        self.push_log("update: memeriksa rilis terbaru".into());
+        self.update_rx = Some(crate::ota::check_latest(self.wake_ctx()));
+    }
+
+    fn ota_plan(&self, update_components: bool) -> OtaPlan {
+        let (form, appimage_path, package_root) = crate::ota::detect_form();
+        OtaPlan {
+            form,
+            appimage_path,
+            package_root,
+            update_components,
+        }
+    }
+
+    /// Fase unduh+verifikasi OTA. Aman selagi TUN aktif: tidak ada
+    /// file diganti, komponen tidak disentuh. `auto_install`
+    /// Some(komponen) = langsung install sesudah unduh (TUN tidak
+    /// aktif); None = tunggu konfirmasi user (TUN aktif).
+    fn start_update_prepare(
+        &mut self,
+        release: usque_logic::ReleaseInfo,
+        auto_install: Option<bool>,
+    ) {
+        if self.update_preparing || self.update_installing {
+            return;
+        }
+        let plan = self.ota_plan(auto_install.unwrap_or(false));
+        self.update_preparing = true;
+        self.update_auto_install = auto_install;
+        self.update_progress = None;
+        self.update_installed = None;
+        self.update_status = Some(format!(
+            "Mengunduh update v{} ({})…",
+            release.version,
+            plan.form.label_id()
+        ));
+        self.push_log(format!(
+            "update: unduh v{} dimulai (bentuk {})",
+            release.version,
+            plan.form.label_id()
+        ));
+        self.update_rx = Some(crate::ota::prepare_update(release, plan, self.wake_ctx()));
+    }
+
+    /// Install asset terverifikasi. Komponen hanya diperbarui
+    /// saat TUN tidak aktif (pemanggil memastikan; jalur TUN aktif
+    /// lewat konfirmasi + putuskan dulu).
+    fn start_install_prepared(&mut self, prepared: OtaPrepared, update_components: bool) {
+        if self.update_installing {
+            return;
+        }
+        self.update_installing = true;
+        self.update_prepared = None;
+        self.update_status = Some(format!("Menginstall update v{}…", prepared.release.version));
+        self.push_log(format!(
+            "update: install v{} dimulai (komponen terpasang: {})",
+            prepared.release.version,
+            if update_components {
+                "diperbarui"
+            } else {
+                "nanti"
+            }
+        ));
+        self.update_rx = Some(crate::ota::install_prepared(
+            prepared,
+            update_components,
+            self.wake_ctx(),
+        ));
+    }
+
+    /// Konfirmasi install lengkap saat TUN aktif: putuskan cleanup
+    /// terverifikasi, update komponen+GUI, sambung lagi profil
+    /// yang sama otomatis, laporkan tiap tahap.
+    fn confirm_update_full(&mut self, prepared: OtaPrepared) {
+        self.update_pending_prepared = Some(prepared);
+        self.update_prepared = None;
+        self.update_reconnect_after = true;
+        self.update_status = Some(
+            "Tahap 1/3: memutuskan TUN (cleanup terverifikasi) sebelum update komponen…".into(),
+        );
+        self.push_log(
+            "update: TUN diputuskan dulu agar komponen tidak diperbarui di tengah sesi aktif"
+                .into(),
+        );
+        self.disconnect();
+    }
+
+    fn poll_ota(&mut self) {
+        // Hasil sambung-lagi sesudah update dilaporkan jujur.
+        if self.update_reconnect_watch {
+            match &self.state {
+                usque_logic::State::Connected {
+                    mode: Mode::Tun, ..
+                } => {
+                    self.update_reconnect_watch = false;
+                    self.update_status = Some(
+                        "Update selesai dan TUN tersambung lagi. Tekan Restart sekarang                          untuk membuka GUI versi baru (TUN tetap jalan)."
+                            .into(),
+                    );
+                    self.push_log("update: TUN tersambung lagi sesudah update".into());
+                }
+                usque_logic::State::Error { stage, detail } => {
+                    self.update_reconnect_watch = false;
+                    let msg = format!(
+                        "Sambung lagi sesudah update GAGAL (stage {stage:?}: {detail}).                          Update-nya sendiri terpasang; tekan Hubungkan di Beranda                          untuk mencoba manual."
+                    );
+                    self.update_status = Some(msg.clone());
+                    self.notice = Some(msg.clone());
+                    self.push_log_error(msg);
+                }
+                _ => {}
+            }
+        }
+        // Install lengkap menunggu TUN benar-benar terputus bersih.
+        if self.update_pending_prepared.is_some()
+            && matches!(self.state, usque_logic::State::Disconnected)
+            && !self.tun_session_active()
+            && self.core.is_none()
+        {
+            let prepared = self.update_pending_prepared.take().unwrap();
+            self.push_log("update: TUN terputus bersih; tahap 2/3 install update".into());
+            self.update_status = Some("Tahap 2/3: menginstall update…".into());
+            self.start_install_prepared(prepared, true);
+        } else if self.update_pending_prepared.is_some()
+            && matches!(self.state, usque_logic::State::CleanupFailed { .. })
+        {
+            // Unduhan dipertahankan: user bisa konfirmasi lagi
+            // sesudah cleanup beres.
+            self.update_prepared = self.update_pending_prepared.take();
+            self.update_reconnect_after = false;
+            self.update_status = Some(
+                "Update dibatalkan: cleanup TUN gagal. Selesaikan cleanup (Putuskan) dulu.".into(),
+            );
+            self.push_log_error("update dibatalkan: cleanup TUN gagal".into());
+        }
+        let Some(rx) = self.update_rx.take() else {
+            return;
+        };
+        let mut keep = true;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                OtaMsg::Log(line) => self.push_log(line),
+                OtaMsg::DebugLog(line) => self.push_log_debug(line),
+                OtaMsg::Progress { downloaded, total } => {
+                    self.update_progress = Some((downloaded, total));
+                }
+                OtaMsg::CheckDone(Ok(Some(release))) => {
+                    keep = false;
+                    let dismissed = self.store.dismissed_update_version.as_deref()
+                        == Some(release.version.to_string().as_str());
+                    if dismissed && !self.update_check_manual {
+                        self.push_log_debug(format!(
+                            "update v{} tersedia tetapi dipilih tetap di versi ini",
+                            release.version
+                        ));
+                        self.update_status = None;
+                    } else {
+                        self.push_log(format!(
+                            "update: versi baru v{} tersedia (berjalan v{})",
+                            release.version,
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        self.update_status = Some(format!(
+                            "Update v{} tersedia. Lihat Pengaturan > Update untuk install.",
+                            release.version
+                        ));
+                        if !self.update_check_manual {
+                            self.notice = Some(format!(
+                                "Update Usque GUI v{} tersedia. Buka Pengaturan > Update                                  untuk melihat catatan rilis dan install.",
+                                release.version
+                            ));
+                        }
+                        self.update_release = Some(release);
+                    }
+                }
+                OtaMsg::CheckDone(Ok(None)) => {
+                    keep = false;
+                    self.update_release = None;
+                    self.update_status = Some(format!(
+                        "Sudah versi terbaru (v{}).",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    self.push_log("update: sudah versi terbaru".into());
+                }
+                OtaMsg::CheckDone(Err(e)) => {
+                    keep = false;
+                    self.update_status = Some(e.clone());
+                    self.push_log_warn(e);
+                }
+                OtaMsg::PreparedDone(Ok(prepared)) => {
+                    keep = false;
+                    self.update_preparing = false;
+                    self.update_progress = None;
+                    self.push_log(format!(
+                        "update: unduhan v{} terverifikasi dan siap install",
+                        prepared.release.version
+                    ));
+                    if let Some(components) = self.update_auto_install.take() {
+                        self.start_install_prepared(prepared, components);
+                    } else {
+                        self.update_status = Some(format!(
+                            "Unduhan update v{} terverifikasi. Konfirmasi install di bawah.",
+                            prepared.release.version
+                        ));
+                        self.update_prepared = Some(prepared);
+                    }
+                }
+                OtaMsg::PreparedDone(Err(e)) => {
+                    keep = false;
+                    self.update_preparing = false;
+                    self.update_auto_install = None;
+                    self.update_progress = None;
+                    self.update_status = Some(format!("Unduh update gagal: {e}"));
+                    self.push_log_error(format!("unduh update gagal: {e}"));
+                    self.notice = Some(format!("Unduh update gagal: {e}"));
+                }
+                OtaMsg::InstallDone(Ok(installed)) => {
+                    keep = false;
+                    self.update_installing = false;
+                    self.update_progress = None;
+                    self.update_release = None;
+                    self.installed_version = read_installed_version_file();
+                    self.update_status = Some(installed.summary.clone());
+                    self.push_log(format!(
+                        "{} (komponen terpasang: {})",
+                        installed.summary,
+                        if installed.components_updated {
+                            "diperbarui"
+                        } else {
+                            "belum"
+                        }
+                    ));
+                    self.update_installed = Some(installed);
+                    if self.update_reconnect_after {
+                        self.update_reconnect_after = false;
+                        self.mode = Mode::Tun;
+                        self.push_log(
+                            "update: tahap 3/3 menyambung lagi TUN profil yang sama".into(),
+                        );
+                        self.update_status = Some(
+                            "Update terpasang. Menyambung lagi TUN profil yang sama…                              sesudah terhubung, tekan Restart sekarang (TUN tetap jalan)."
+                                .into(),
+                        );
+                        self.connect();
+                    }
+                }
+                OtaMsg::InstallDone(Err(e)) => {
+                    keep = false;
+                    self.update_installing = false;
+                    self.update_progress = None;
+                    self.update_status = Some(format!("Install update gagal: {e}"));
+                    self.push_log_error(format!("install update gagal: {e}"));
+                    self.notice = Some(format!("Install update gagal: {e}"));
+                    if self.update_reconnect_after {
+                        // Kembalikan konektivitas user walau update
+                        // gagal di tengah jalan.
+                        self.update_reconnect_after = false;
+                        self.mode = Mode::Tun;
+                        self.push_log("update gagal; menyambung lagi TUN profil yang sama".into());
+                        self.update_reconnect_watch = true;
+                        self.connect();
+                    }
+                }
+            }
+        }
+        if keep {
+            self.update_rx = Some(rx);
+        }
+    }
+
+    /// Restart GUI saja sesudah OTA: proses baru versi baru dibuka,
+    /// GUI lama keluar bersih. TUN aktif TIDAK diputus (daemon
+    /// helper tetap jalan, GUI baru mengadopsi sesi). Proxy aktif
+    /// berhenti (core adalah anak GUI) dan proxy sistem dipulihkan.
+    fn restart_gui(&mut self, ctx: &egui::Context) {
+        let Some(installed) = self.update_installed.clone() else {
+            return;
+        };
+        let target = installed.restart_target.clone();
+        self.cancel_watchdog();
+        if self.core.is_some() {
+            self.push_log(
+                "restart GUI: proxy berhenti (core anak GUI); hubungkan lagi di GUI baru".into(),
+            );
+            if let Some(mut core) = self.core.take() {
+                core.stop();
+            }
+            self.core_rx = None;
+            self.state = usque_logic::State::Disconnected;
+            self.sync_system_proxy();
+        }
+        if self.tun_active() {
+            self.push_log(
+                "restart GUI saja: TUN tetap jalan lewat daemon helper dan diadopsi GUI baru"
+                    .into(),
+            );
+        }
+        use std::os::unix::process::CommandExt;
+        let spawned = std::process::Command::new(&target)
+            .env("USQUE_INSTANCE_RESTART", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn();
+        match spawned {
+            Ok(_) => {
+                self.push_log(format!(
+                    "restart GUI: membuka {} lalu keluar",
+                    target.display()
+                ));
+                self.quit_pending = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(e) => {
+                self.notice = Some(format!(
+                    "Restart gagal membuka {}: {e}. Tutup GUI ini dan buka lagi manual.",
+                    target.display()
+                ));
+                self.push_log_error(format!("restart GUI gagal: {e}"));
+            }
+        }
+    }
+
     fn poll_channels(&mut self, ctx: &egui::Context) {
         let mut request_repaint = false;
+        self.poll_instance(ctx);
+        self.poll_ota();
         self.poll_wizard_install();
         self.poll_uninstall();
         // Tes wizard lolos begitu sesi terhubung dan trace membuktikan
@@ -4471,6 +4979,15 @@ impl eframe::App for UsqueApp {
                 tray.set_wake_context(ctx.clone());
             }
             self.sync_tray_profiles();
+            if let Some(guard) = &self.instance_guard {
+                guard.set_wake_context(ctx.clone());
+            }
+            // F27: cek update otomatis hanya bila user mengaktifkan
+            // (bawaan mati); hanya memeriksa + memberi tahu.
+            if self.store.check_updates_on_start && !self.update_auto_checked {
+                self.update_auto_checked = true;
+                self.start_update_check(false);
+            }
             self.begin_startup_sync();
             // Backup proxy sistem tertinggal dari sesi yang mati
             // sebelum restore wajib dipulihkan sekarang.
@@ -4495,6 +5012,8 @@ impl eframe::App for UsqueApp {
             || self.register_rx.is_some()
             || self.diag_rx.is_some()
             || self.wizard_install_rx.is_some()
+            || self.update_rx.is_some()
+            || self.update_pending_prepared.is_some()
             || self.uninstall_rx.is_some()
             || self.quit_pending
             || self.uninstall_pending
@@ -4735,19 +5254,8 @@ impl UsqueApp {
             } else if self.wizard_install_rx.is_some() {
                 ui.label("Memasang helper… setujui prompt password admin bila muncul.");
             } else {
-                if Self::wizard_install_paths().is_some() {
-                    if ui.button("Berikan izin & lanjut").clicked() {
-                        self.wizard_install_helper();
-                    }
-                } else {
-                    let cmd = "sudo bash scripts/install-helper-dev.sh ./dist";
-                    ui.label("Skrip install tidak ditemukan di paket ini. Jalankan manual dari folder paket:");
-                    ui.horizontal(|ui| {
-                        ui.code(cmd);
-                        if ui.button("Salin perintah").clicked() {
-                            ui.ctx().copy_text(cmd.to_string());
-                        }
-                    });
+                if ui.button("Berikan izin & lanjut").clicked() {
+                    self.wizard_install_helper();
                 }
                 if ui.button("Cek lagi").clicked() {
                     if crate::helper_client::default_socket_path().exists() {
@@ -5167,7 +5675,7 @@ impl UsqueApp {
             ) {
                 if self.wizard_install_rx.is_some() {
                     ui.label("Memasang helper… setujui prompt password admin bila muncul.");
-                } else if Self::wizard_install_paths().is_some() {
+                } else {
                     ui.label(
                         "Mode TUN butuh helper root sekali install. Password admin \
                          diminta sekali; sesudahnya connect/stop TUN tanpa prompt.",
@@ -5175,15 +5683,6 @@ impl UsqueApp {
                     if ui.button("Pasang helper TUN").clicked() {
                         self.wizard_install_helper();
                     }
-                } else {
-                    let cmd = "sudo bash scripts/install-helper-dev.sh ./dist";
-                    ui.label("Skrip install tidak ditemukan di paket ini. Jalankan manual dari folder paket:");
-                    ui.horizontal(|ui| {
-                        ui.code(cmd);
-                        if ui.button("Salin perintah").clicked() {
-                            ui.ctx().copy_text(cmd.to_string());
-                        }
-                    });
                 }
                 ui.add_space(12.0);
             } else if usque_logic::install_paths::needs_helper_reinstall(
@@ -5209,17 +5708,67 @@ impl UsqueApp {
                 );
                 if self.wizard_install_rx.is_some() {
                     ui.label("Memasang ulang helper… setujui prompt password admin bila muncul.");
-                } else if Self::wizard_install_paths().is_some() {
-                    if ui.button("Pasang ulang helper").clicked() {
-                        self.wizard_install_helper();
-                    }
-                } else {
-                    ui.label(
-                        "Skrip install tidak ditemukan di paket ini. Pasang ulang \
-                         dari paket zip/AppImage resmi.",
-                    );
+                } else if ui.button("Pasang ulang helper").clicked() {
+                    self.wizard_install_helper();
                 }
                 ui.add_space(12.0);
+            }
+            // Beda versi paket berjalan vs komponen terpasang
+            // (F27 Bug 1): paket baru yang dijalankan langsung
+            // tidak boleh diam-diam memakai helper/core lama.
+            match self.installed_version_decision() {
+                usque_logic::InstalledVersionDecision::PackageNewer { installed } => {
+                    let installed_label = installed
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| "versi lama (tidak tercatat)".to_string());
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(120, 95, 20))
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "Komponen terpasang {installed_label}, paket ini v{}.                                  Helper/core terpasang belum ikut naik.",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                            if self.wizard_install_rx.is_some() {
+                                ui.label("Memperbarui komponen… setujui prompt password admin bila muncul.");
+                            } else if session_active {
+                                ui.label(
+                                    "Putuskan koneksi dulu untuk memperbarui komponen:                                      helper tidak diperbarui di tengah sesi TUN aktif                                      (state sesi + journal), dan core berjalan tetap                                      versi lama sampai reconnect.",
+                                );
+                            } else if ui.button("Perbarui komponen terpasang").clicked() {
+                                self.wizard_install_helper();
+                            }
+                        });
+                    ui.add_space(8.0);
+                }
+                usque_logic::InstalledVersionDecision::InstalledNewer { installed } => {
+                    ui.label(format!(
+                        "Komponen terpasang v{installed} lebih baru dari paket ini v{};                          tidak diturunkan. Jalankan paket yang lebih baru untuk menyamakan.",
+                        env!("CARGO_PKG_VERSION")
+                    ));
+                    ui.add_space(8.0);
+                }
+                _ => {}
+            }
+            // Update OTA tersedia / selesai (F27).
+            if let Some(installed) = self.update_installed.clone() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(&installed.summary);
+                    if ui.button("Restart sekarang").clicked() {
+                        self.restart_gui(ui.ctx());
+                    }
+                    ui.label(
+                        "Restart hanya membuka ulang GUI; TUN yang aktif tetap jalan                          lewat daemon dan diadopsi GUI baru.",
+                    );
+                });
+                ui.add_space(8.0);
+            } else if let Some(release) = self.update_release.clone() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Update v{} tersedia.", release.version));
+                    if ui.button("Lihat update").clicked() {
+                        self.screen = Screen::Settings;
+                    }
+                });
+                ui.add_space(8.0);
             }
             // Indikator watchdog auto-reconnect (F26) + jalan keluar
             // manual selama siklus reconnect/backoff berjalan.
@@ -6107,6 +6656,8 @@ impl UsqueApp {
             }
         }
         ui.separator();
+        self.ui_update(ui);
+        ui.separator();
         ui.heading("Wizard");
         ui.label(
             "Wizard panduan awal (register, izin TUN, pengaturan, tes) \
@@ -6119,6 +6670,186 @@ impl UsqueApp {
         }
         ui.separator();
         self.ui_uninstall(ui);
+    }
+
+    /// Pengaturan > Update (F27 OTA): periksa, info versi/catatan,
+    /// install dengan progress, restart. Dua pilihan eksplisit
+    /// bila TUN aktif (keamanan komponen di tengah sesi).
+    fn ui_update(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Update");
+        let (form, _, _) = crate::ota::detect_form();
+        let installed_label = self
+            .installed_version
+            .or(self.helper_version)
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| {
+                if Self::helper_installed() {
+                    "versi lama (tidak tercatat)".to_string()
+                } else {
+                    "belum terpasang".to_string()
+                }
+            });
+        ui.label(format!(
+            "Versi berjalan: v{} ({}) · Komponen terpasang: {installed_label}",
+            env!("CARGO_PKG_VERSION"),
+            form.label_id()
+        ));
+        ui.label(
+            "Update diunduh dari rilis GitHub BlueHat358/usque-gui dan diverifikasi              SHA256 sebelum dipasang. Tidak ada update diam-diam: unduh/install              hanya sesudah kamu menekan Install update.",
+        );
+        let mut auto_check = self.store.check_updates_on_start;
+        if ui
+            .checkbox(&mut auto_check, "Periksa update otomatis saat GUI dibuka")
+            .changed()
+        {
+            self.store.check_updates_on_start = auto_check;
+            self.persist_store();
+            self.push_log(format!(
+                "periksa update otomatis {}",
+                if auto_check {
+                    "diaktifkan"
+                } else {
+                    "dimatikan"
+                }
+            ));
+        }
+        let busy = self.update_rx.is_some() || self.update_installing;
+        if ui
+            .add_enabled(!busy, egui::Button::new("Periksa update"))
+            .clicked()
+        {
+            self.start_update_check(true);
+        }
+        if let Some(status) = self.update_status.clone() {
+            ui.label(status);
+        }
+        if let Some((downloaded, total)) = self.update_progress {
+            let frac = if total > 0 {
+                downloaded as f32 / total as f32
+            } else {
+                0.0
+            };
+            ui.add(egui::ProgressBar::new(frac).show_percentage().text(format!(
+                "{} / {}",
+                usque_logic::format_bytes(downloaded),
+                usque_logic::format_bytes(total)
+            )));
+        }
+        if let Some(installed) = self.update_installed.clone() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(&installed.summary);
+                if ui.button("Restart sekarang").clicked() {
+                    self.restart_gui(ui.ctx());
+                }
+                ui.label(
+                    "Restart hanya membuka ulang GUI ke versi baru. TUN yang aktif                      tidak diputus: daemon helper tetap jalan dan GUI baru mengadopsi                      sesi. Proxy yang aktif berhenti dan dihubungkan lagi manual.",
+                );
+            });
+            return;
+        }
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        ui.separator();
+        ui.strong(format!(
+            "Update tersedia: v{} (berjalan v{})",
+            release.version,
+            env!("CARGO_PKG_VERSION")
+        ));
+        if !release.notes.trim().is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("update-notes")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.label(release.notes.trim());
+                });
+        }
+        if self.update_installing || self.update_pending_prepared.is_some() {
+            ui.label("Update berjalan… lihat progress di atas dan log Diagnostik.");
+            return;
+        }
+        let helper_installed = Self::helper_installed();
+        // Fase konfirmasi: unduhan sudah terverifikasi, TUN boleh
+        // masih jalan sampai user memilih.
+        if let Some(prepared) = self.update_prepared.clone() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.strong(format!(
+                    "Unduhan update v{} terverifikasi (SHA256 cocok).",
+                    prepared.release.version
+                ));
+                if self.tun_active() && helper_installed {
+                    ui.label(
+                        "Install lengkap akan memutus TUN sebentar: putuskan dengan \
+                         cleanup terverifikasi, update komponen + GUI, lalu sambung \
+                         kembali profil yang sama otomatis. Komponen tidak \
+                         diperbarui di tengah sesi TUN aktif karena helper memegang \
+                         state sesi dan journal, dan core berjalan tetap versi lama \
+                         sampai reconnect.",
+                    );
+                    if ui.button("Putuskan, install, sambung lagi").clicked() {
+                        self.confirm_update_full(prepared.clone());
+                    }
+                    ui.label("Pilihan utama: semua komponen ikut naik sekarang.");
+                    if ui.button("Update GUI saja, komponen nanti").clicked() {
+                        self.start_install_prepared(prepared.clone(), false);
+                    }
+                    ui.label(
+                        "TUN tetap jalan; restart GUI mengadopsi sesi. Pemberitahuan \
+                         komponen tertinggal tetap tampil sampai komponen \
+                         diperbarui saat TUN putus.",
+                    );
+                } else {
+                    if ui.button("Install update sekarang").clicked() {
+                        self.start_install_prepared(prepared.clone(), helper_installed);
+                    }
+                    if helper_installed {
+                        ui.label(
+                            "GUI dan komponen terpasang diperbarui sekaligus \
+                             (password admin sekali untuk komponen).",
+                        );
+                    }
+                }
+                if ui.button("Batalkan update").clicked() {
+                    self.update_prepared = None;
+                    self.update_release = None;
+                    self.update_status =
+                        Some("Update dibatalkan; unduhan terverifikasi tetap di cache.".into());
+                    self.push_log("update dibatalkan user sesudah unduh".into());
+                }
+            });
+            return;
+        }
+        if self.update_preparing {
+            ui.label("Mengunduh dan memverifikasi update… TUN tetap jalan selama unduhan.");
+            return;
+        }
+        if self.tun_active() && helper_installed {
+            ui.label(
+                "TUN sedang aktif. Unduhan + verifikasi SHA256 aman dilakukan selagi \
+                 terhubung; sesudahnya kamu diminta konfirmasi sebelum TUN diputus \
+                 sebentar untuk install komponen.",
+            );
+            if ui.button("Unduh update (TUN tetap jalan)").clicked() {
+                self.start_update_prepare(release.clone(), None);
+            }
+        } else if ui.button("Install update").clicked() {
+            self.start_update_prepare(release.clone(), Some(helper_installed));
+        }
+        if ui.button("Tetap di versi ini").clicked() {
+            self.store.dismissed_update_version = Some(release.version.to_string());
+            self.persist_store();
+            self.update_release = None;
+            self.update_status = Some(format!(
+                "Tetap di v{}. Update v{} tidak ditampilkan lagi oleh pemeriksaan \
+                 otomatis; Periksa update manual tetap menampilkannya.",
+                env!("CARGO_PKG_VERSION"),
+                release.version
+            ));
+            self.push_log(format!(
+                "update v{} dilewati atas pilihan user (tetap di versi ini)",
+                release.version
+            ));
+        }
     }
 
     fn sync_edit_texts(&mut self) {
@@ -6842,6 +7573,8 @@ mod tray_window_tests {
                 backend: WindowBackend::X11,
                 force_x11_env: true,
             },
+            None,
+            None,
             None,
         );
         assert!(app.log.iter().any(|l| l.text.contains("backend XWayland")));

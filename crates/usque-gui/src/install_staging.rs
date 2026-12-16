@@ -91,10 +91,56 @@ fn canonical_package_root(script: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("root paket tidak bisa diturunkan dari {}", canon.display()))
 }
 
-/// Stage payload install lengkap; kembalikan root staging.
-/// Skrip siap jalan: <root>/scripts/install-helper-dev.sh dengan
-/// artifact <root>/dist.
-pub fn stage_install_payload(script: &Path, artifact_dir: &Path) -> Result<PathBuf, String> {
+/// Tulis file tertanam (bytes) ke staging atomik + mode eksplisit.
+fn stage_bytes(root: &Path, dst_rel: &str, content: &[u8], executable: bool) -> Result<(), String> {
+    let dst = root.join(dst_rel);
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("tujuan staging tidak valid: {}", dst.display()))?;
+    create_dir_0755(parent)?;
+    let tmp = parent.join(format!(
+        ".tmp-{}",
+        dst.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string())
+    ));
+    fs::write(&tmp, content).map_err(|e| format!("tulis staging {}: {e}", tmp.display()))?;
+    set_mode(&tmp, if executable { 0o755 } else { 0o644 })?;
+    fs::rename(&tmp, &dst)
+        .map_err(|e| format!("rename staging {} -> {}: {e}", tmp.display(), dst.display()))?;
+    Ok(())
+}
+
+/// File VERSION di root staging: skrip install membacanya dan
+/// mencatatnya ke /usr/lib/usque-gui/VERSION (Bug 1: versi
+/// komponen terpasang harus tercatat).
+fn stage_version_file(root: &Path, version: &str) -> Result<(), String> {
+    stage_bytes(root, "VERSION", format!("{version}\n").as_bytes(), false)
+}
+
+fn stage_plan_versioned(
+    plan: &[usque_logic::StagingFile],
+    version: &str,
+) -> Result<PathBuf, String> {
+    let root = stage_plan(plan)?;
+    if let Err(e) = stage_version_file(&root, version) {
+        cleanup_staging(&root);
+        return Err(e);
+    }
+    Ok(root)
+}
+
+/// Stage payload install lengkap dari paket di disk; kembalikan
+/// root staging. Skrip siap jalan:
+/// <root>/scripts/install-helper-dev.sh dengan artifact
+/// <root>/dist. `gui_exe` eksplisit agar OTA bisa memasang GUI
+/// dari paket baru, bukan GUI yang sedang berjalan.
+pub fn stage_install_payload_from(
+    script: &Path,
+    artifact_dir: &Path,
+    gui_exe: &Path,
+    version: &str,
+) -> Result<PathBuf, String> {
     let root_pkg = canonical_package_root(script)?;
     let artifact = fs::canonicalize(artifact_dir).map_err(|e| {
         format!(
@@ -102,19 +148,159 @@ pub fn stage_install_payload(script: &Path, artifact_dir: &Path) -> Result<PathB
             artifact_dir.display()
         )
     })?;
-    let gui_exe =
-        std::env::current_exe().map_err(|e| format!("path exe GUI tidak diketahui: {e}"))?;
     let exists = |p: &Path| p.exists();
-    let plan = usque_logic::staging_plan_install(&root_pkg, &artifact, &gui_exe, &exists)?;
-    stage_plan(&plan)
+    let plan = usque_logic::staging_plan_install(&root_pkg, &artifact, gui_exe, &exists)?;
+    stage_plan_versioned(&plan, version)
 }
 
-/// Stage payload uninstall (skrip uninstall saja).
+/// Stage payload install dari paket di disk dengan GUI berjalan
+/// sebagai binary GUI yang dipasang (dipertahankan untuk tes;
+/// jalur produksi memakai stage_install_payload_auto dua lapis).
+#[cfg(test)]
+pub fn stage_install_payload(script: &Path, artifact_dir: &Path) -> Result<PathBuf, String> {
+    let gui_exe =
+        std::env::current_exe().map_err(|e| format!("path exe GUI tidak diketahui: {e}"))?;
+    stage_install_payload_from(script, artifact_dir, &gui_exe, env!("CARGO_PKG_VERSION"))
+}
+
+/// Stage payload install dari sematan binary (Bug 2 lapis kedua):
+/// skrip + packaging tertanam, binary helper/core dari
+/// `artifact_dir`, GUI dari `gui_exe`. Dipakai bila discovery
+/// skrip di disk gagal (GUI terpasang/binary lepas) — artifact
+/// tetap wajib ada karena helper/core tidak disematkan.
+pub fn stage_install_payload_embedded(
+    artifact_dir: &Path,
+    gui_exe: &Path,
+    version: &str,
+) -> Result<PathBuf, String> {
+    let artifact = fs::canonicalize(artifact_dir).map_err(|e| {
+        format!(
+            "payload install tidak lengkap, folder artifact tidak ditemukan: {} ({e})",
+            artifact_dir.display()
+        )
+    })?;
+    let helper = artifact.join("usque-helper");
+    let core = ["usque-core", "usque-core-dev", "usque"]
+        .iter()
+        .map(|n| artifact.join(n))
+        .find(|p| p.exists());
+    let mut missing: Vec<String> = Vec::new();
+    if !helper.exists() {
+        missing.push(helper.display().to_string());
+    }
+    if core.is_none() {
+        missing.push(format!("{}/usque-core", artifact.display()));
+    }
+    if !gui_exe.exists() {
+        missing.push(gui_exe.display().to_string());
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "payload install tidak lengkap, file hilang: {}",
+            missing.join(", ")
+        ));
+    }
+    let core = core.expect("core ada sesudah cek missing");
+    let root = staging_base();
+    cleanup_staging(&root);
+    let result = (|| -> Result<(), String> {
+        create_dir_0755(&root)?;
+        for f in crate::embedded_payload::EMBEDDED_INSTALL_FILES {
+            stage_bytes(&root, f.dst_rel, f.content, f.executable)?;
+        }
+        for (src, dst_rel) in [
+            (gui_exe.to_path_buf(), "dist/usque-gui"),
+            (helper, "dist/usque-helper"),
+            (core, "dist/usque-core"),
+        ] {
+            stage_one(
+                &root,
+                &usque_logic::StagingFile {
+                    src,
+                    dst_rel: PathBuf::from(dst_rel),
+                    executable: true,
+                },
+            )?;
+        }
+        stage_version_file(&root, version)
+    })();
+    match result {
+        Ok(()) => Ok(root),
+        Err(e) => {
+            cleanup_staging(&root);
+            Err(e)
+        }
+    }
+}
+
+/// Stage payload install dua lapis: paket di disk lebih dulu,
+/// sematan binary bila skrip tidak ditemukan. Kembalikan root
+/// staging + label sumber untuk log.
+pub fn stage_install_payload_auto(
+    script: Option<&Path>,
+    artifact_dir: Option<&Path>,
+    gui_exe: &Path,
+    version: &str,
+) -> Result<(PathBuf, &'static str), String> {
+    let artifact = artifact_dir.ok_or_else(|| {
+        "binary helper/core tidak ditemukan di dekat GUI ini; install TUN butuh paket          AppImage/zip resmi (helper dan core tidak disematkan di GUI)"
+            .to_string()
+    })?;
+    if let Some(script) = script {
+        match stage_install_payload_from(script, artifact, gui_exe, version) {
+            Ok(root) => return Ok((root, "paket di disk")),
+            Err(e) => {
+                // Paket di disk tidak lengkap (mis. share lama tanpa
+                // packaging): sematan adalah lapis kedua, bukan
+                // jalan buntu.
+                let root = stage_install_payload_embedded(artifact, gui_exe, version)
+                    .map_err(|e2| format!("{e}; sematan juga gagal: {e2}"))?;
+                return Ok((root, "sematan binary (paket di disk tidak lengkap)"));
+            }
+        }
+    }
+    let root = stage_install_payload_embedded(artifact, gui_exe, version)?;
+    Ok((root, "sematan binary"))
+}
+
+/// Stage payload uninstall (skrip uninstall saja) dari disk.
 pub fn stage_uninstall_payload(script: &Path) -> Result<PathBuf, String> {
     let root_pkg = canonical_package_root(script)?;
     let exists = |p: &Path| p.exists();
     let plan = usque_logic::staging_plan_uninstall(&root_pkg, &exists)?;
     stage_plan(&plan)
+}
+
+/// Stage payload uninstall dua lapis: skrip di disk lebih dulu,
+/// sematan binary selalu tersedia sebagai lapis kedua, sehingga
+/// uninstall dari layout apa pun tidak lagi berhenti di pesan
+/// "jalankan manual" (Bug 2).
+pub fn stage_uninstall_payload_auto(
+    script: Option<&Path>,
+) -> Result<(PathBuf, &'static str), String> {
+    if let Some(script) = script {
+        if let Ok(root) = stage_uninstall_payload(script) {
+            return Ok((root, "paket di disk"));
+        }
+    }
+    let root = staging_base();
+    cleanup_staging(&root);
+    let result = (|| -> Result<(), String> {
+        create_dir_0755(&root)?;
+        stage_bytes(
+            &root,
+            "scripts/uninstall-helper-dev.sh",
+            crate::embedded_payload::EMBEDDED_UNINSTALL_SCRIPT.as_bytes(),
+            true,
+        )
+    })();
+    match result {
+        Ok(()) => Ok((root, "sematan binary")),
+        Err(e) => {
+            cleanup_staging(&root);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +380,42 @@ mod tests {
         assert!(root.join("packaging/polkit/49-usque-gui.rules.in").exists());
         cleanup_staging(&root);
         assert!(!root.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_embedded_uninstall_and_install() {
+        // Bug 2: tanpa skrip di disk, sematan tetap menghasilkan
+        // staging uninstall + install yang lengkap.
+        let base =
+            std::env::temp_dir().join(format!("usque-staging-embedded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let artifact = base.join("lib");
+        write_file(&artifact.join("usque-helper"), b"helper-binary");
+        write_file(&artifact.join("usque-core"), b"core-binary");
+        let gui = base.join("usque-gui");
+        write_file(&gui, b"gui-binary");
+
+        // Uji stage_bytes langsung ke root simulasi (stage_*_auto
+        // memakai cache user sungguhan).
+        let root = base.join("staging");
+        create_dir_0755(&root).unwrap();
+        for f in crate::embedded_payload::EMBEDDED_INSTALL_FILES {
+            stage_bytes(&root, f.dst_rel, f.content, f.executable).unwrap();
+        }
+        stage_version_file(&root, "0.1.5").unwrap();
+        assert_eq!(fs::read_to_string(root.join("VERSION")).unwrap(), "0.1.5\n");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root.join("scripts/uninstall-helper-dev.sh")), 0o755);
+        assert_eq!(
+            mode(&root.join("packaging/polkit/49-usque-gui.rules.in")),
+            0o644
+        );
+        assert!(
+            fs::read_to_string(root.join("scripts/install-helper-dev.sh"))
+                .unwrap()
+                .contains("usque-helper")
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

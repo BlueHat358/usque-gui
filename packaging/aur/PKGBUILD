@@ -1,6 +1,6 @@
 # Maintainer: BlueHat <BlueHat358@users.noreply.github.com>
 pkgname=usque-gui
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc="Cloudflare WARP (MASQUE) GUI for Linux: SNI-bug profiles, TUN/Proxy, Zero Trust"
 arch=('x86_64')
@@ -51,6 +51,32 @@ package() {
     "$pkgdir/usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy"
   install -Dm644 packaging/polkit/49-usque-gui.rules.in \
     "$pkgdir/usr/share/usque-gui/49-usque-gui.rules.in"
+
+  # Skrip + packaging di share (F27): GUI terpasang menemukan
+  # skrip install/uninstall; VERSION mencatat versi komponen.
+  install -Dm755 scripts/install-helper-dev.sh \
+    "$pkgdir/usr/share/usque-gui/scripts/install-helper-dev.sh"
+  install -Dm755 scripts/uninstall-helper-dev.sh \
+    "$pkgdir/usr/share/usque-gui/scripts/uninstall-helper-dev.sh"
+  install -Dm644 packaging/systemd/usque-helper.service \
+    "$pkgdir/usr/share/usque-gui/packaging/systemd/usque-helper.service"
+  install -Dm644 packaging/polkit/id.bluehat.usque-gui.helper.policy \
+    "$pkgdir/usr/share/usque-gui/packaging/polkit/id.bluehat.usque-gui.helper.policy"
+  install -Dm644 packaging/polkit/49-usque-gui.rules.in \
+    "$pkgdir/usr/share/usque-gui/packaging/polkit/49-usque-gui.rules.in"
+  install -Dm644 packaging/desktop/usque-gui-zt.desktop.in \
+    "$pkgdir/usr/share/usque-gui/packaging/desktop/usque-gui-zt.desktop.in"
+  install -Dm644 packaging/desktop/usque-gui.desktop \
+    "$pkgdir/usr/share/usque-gui/packaging/desktop/usque-gui.desktop"
+  install -Dm644 packaging/icons/usque-gui.svg \
+    "$pkgdir/usr/share/usque-gui/packaging/icons/usque-gui.svg"
+  for sz in 256 128 64 48 32; do
+    install -Dm644 "packaging/icons/usque-gui-$sz.png" \
+      "$pkgdir/usr/share/usque-gui/packaging/icons/usque-gui-$sz.png"
+  done
+  echo "$pkgver" > VERSION.pkg
+  install -Dm644 VERSION.pkg "$pkgdir/usr/lib/usque-gui/VERSION"
+  install -Dm644 VERSION.pkg "$pkgdir/usr/share/usque-gui/VERSION"
 
   install -Dm644 packaging/desktop/usque-gui.desktop \
     "$pkgdir/usr/share/applications/usque-gui.desktop"

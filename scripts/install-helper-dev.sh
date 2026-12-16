@@ -4,7 +4,10 @@
 # sebelum ditimpa. Lihat docs/M2-TEST.md untuk urutan tes sesudah install.
 #
 # Pemakaian: sudo bash scripts/install-helper-dev.sh [DIR_ARTIFACT] [--yes]
-#              [--prompt-polkit] [--user <username>]
+#              [--prompt-polkit] [--user <username>] [--version <x.y.z>]
+#   --version: versi komponen yang dipasang, dicatat ke
+#   /usr/lib/usque-gui/VERSION (default: file VERSION di root paket;
+#   GUI staging menulisnya dari versi paket berjalan).
 #   DIR_ARTIFACT default ./dist, berisi: usque-gui, usque-helper,
 #   usque-core-dev (fallback diterima: usque-core, usque).
 #   Default (F20): pasang rule polkit khusus user penginstall agar
@@ -16,6 +19,7 @@ set -euo pipefail
 YES=0
 PROMPT_POLKIT=0
 RULE_USER=""
+INSTALL_VERSION=""
 ARTIFACT_DIR="./dist"
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -27,8 +31,14 @@ while [ "$#" -gt 0 ]; do
       RULE_USER="$1"
       ;;
     --user=*) RULE_USER="${1#--user=}" ;;
+    --version)
+      shift
+      [ "$#" -gt 0 ] || { echo "--version butuh nilai x.y.z"; exit 1; }
+      INSTALL_VERSION="$1"
+      ;;
+    --version=*) INSTALL_VERSION="${1#--version=}" ;;
     -h|--help)
-      echo "Pemakaian: sudo bash scripts/install-helper-dev.sh [DIR_ARTIFACT] [--yes] [--prompt-polkit] [--user <username>]"
+      echo "Pemakaian: sudo bash scripts/install-helper-dev.sh [DIR_ARTIFACT] [--yes] [--prompt-polkit] [--user <username>] [--version <x.y.z>]"
       echo "  DIR_ARTIFACT default ./dist (berisi usque-gui, usque-helper, usque-core-dev)"
       echo "  --prompt-polkit: jangan pasang rule tanpa-prompt (prompt auth_admin_keep seperti semula)"
       echo "  --user <username>: user pemilik rule polkit (default: \$SUDO_USER)"
@@ -50,6 +60,18 @@ ZT_DESKTOP_DEST="/usr/share/applications/usque-gui-zt.desktop"
 DESKTOP_SRC="$REPO_ROOT/packaging/desktop/usque-gui.desktop"
 DESKTOP_DEST="/usr/share/applications/usque-gui.desktop"
 ICONS_DIR="$REPO_ROOT/packaging/icons"
+# Versi komponen terpasang (F27 Bug 1): dicatat ke
+# /usr/lib/usque-gui/VERSION agar GUI bisa membandingkan versi
+# paket berjalan vs komponen terpasang. Sumber: --version, lalu
+# file VERSION di root paket (zip/AppImage/staging GUI).
+if [ -z "$INSTALL_VERSION" ] && [ -f "$REPO_ROOT/VERSION" ]; then
+  INSTALL_VERSION="$(head -n1 "$REPO_ROOT/VERSION" | tr -d ' \t\r')"
+fi
+INSTALL_VERSION="${INSTALL_VERSION#v}"
+if [ -n "$INSTALL_VERSION" ] && ! printf '%s' "$INSTALL_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "STOP: versi tidak valid: '$INSTALL_VERSION' (pola x.y.z)"
+  exit 1
+fi
 SOCKET="/run/usque-gui/helper.sock"
 JOURNAL="/var/lib/usque-gui/journal.json"
 TS="$(date +%Y%m%d-%H%M%S)"
@@ -155,6 +177,10 @@ FUNGSI
     symlink       -> /usr/local/bin/usque-gui -> /usr/lib/usque-gui/usque-gui
     unit systemd  -> /usr/lib/systemd/system/usque-helper.service
     policy polkit -> /usr/share/polkit-1/actions/id.bluehat.usque-gui.helper.policy
+    skrip+packaging -> /usr/share/usque-gui/{scripts,packaging}
+                     (agar GUI terpasang menemukan skrip
+                     install/uninstall tanpa folder paket)
+    versi         -> /usr/lib/usque-gui/VERSION (${INSTALL_VERSION:-tidak tercatat})
     entri menu    -> /usr/share/applications/usque-gui.desktop
     ikon          -> /usr/share/icons/hicolor/{scalable,256x256,128x128,64x64,48x48,32x32}/apps/usque-gui.*
 $RULE_EXPLAIN
@@ -264,6 +290,44 @@ for sz in 256 128 64 48 32; do
     install_file "$ICONS_DIR/usque-gui-$sz.png" "/usr/share/icons/hicolor/${sz}x${sz}/apps/usque-gui.png" 0644
   fi
 done
+# --- skrip + packaging ke share sistem (F27 Bug 2 lapis pertama) ---
+# GUI terpasang di /usr/lib/usque-gui menemukan skrip di
+# /usr/share/usque-gui/scripts; tanpa salinan ini uninstall dari
+# GUI terpasang berhenti di "skrip tidak ditemukan".
+mkdir -p /usr/share/usque-gui/scripts \
+  /usr/share/usque-gui/packaging/systemd \
+  /usr/share/usque-gui/packaging/polkit \
+  /usr/share/usque-gui/packaging/desktop \
+  /usr/share/usque-gui/packaging/icons
+install_file "$REPO_ROOT/scripts/install-helper-dev.sh" /usr/share/usque-gui/scripts/install-helper-dev.sh 0755
+install_file "$REPO_ROOT/scripts/uninstall-helper-dev.sh" /usr/share/usque-gui/scripts/uninstall-helper-dev.sh 0755
+install_file "$UNIT_SRC" /usr/share/usque-gui/packaging/systemd/usque-helper.service 0644
+install_file "$POLICY_SRC" /usr/share/usque-gui/packaging/polkit/id.bluehat.usque-gui.helper.policy 0644
+if [ -f "$RULE_TEMPLATE" ]; then
+  install_file "$RULE_TEMPLATE" /usr/share/usque-gui/packaging/polkit/49-usque-gui.rules.in 0644
+fi
+install_file "$ZT_DESKTOP_TEMPLATE" /usr/share/usque-gui/packaging/desktop/usque-gui-zt.desktop.in 0644
+install_file "$DESKTOP_SRC" /usr/share/usque-gui/packaging/desktop/usque-gui.desktop 0644
+install_file "$ICONS_DIR/usque-gui.svg" /usr/share/usque-gui/packaging/icons/usque-gui.svg 0644
+for sz in 256 128 64 48 32; do
+  if [ -f "$ICONS_DIR/usque-gui-$sz.png" ]; then
+    install_file "$ICONS_DIR/usque-gui-$sz.png" "/usr/share/usque-gui/packaging/icons/usque-gui-$sz.png" 0644
+  fi
+done
+
+# --- catat versi komponen terpasang (F27 Bug 1) ---------------------
+if [ -n "$INSTALL_VERSION" ]; then
+  printf '%s\n' "$INSTALL_VERSION" > /usr/lib/usque-gui/VERSION
+  chmod 0644 /usr/lib/usque-gui/VERSION
+  printf '%s\n' "$INSTALL_VERSION" > /usr/share/usque-gui/VERSION
+  chmod 0644 /usr/share/usque-gui/VERSION
+  echo "versi komponen terpasang dicatat: $INSTALL_VERSION"
+else
+  # Versi tidak diketahui: file VERSION lama akan berbohong, hapus.
+  rm -f /usr/lib/usque-gui/VERSION /usr/share/usque-gui/VERSION
+  echo "PERINGATAN: versi komponen tidak diketahui (--version/file VERSION tidak ada);"
+  echo "GUI akan menawarkannya sebagai instalasi lama yang perlu diperbarui."
+fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
@@ -378,6 +442,9 @@ fi
 
 echo ""
 echo "Install selesai: helper usque-helper terpasang dan aktif, socket $SOCKET tersedia."
+if [ -n "$INSTALL_VERSION" ]; then
+  echo "Komponen terpasang versi $INSTALL_VERSION (tercatat di /usr/lib/usque-gui/VERSION)."
+fi
 if [ "$PROMPT_POLKIT" = "1" ]; then
   echo "polkit: mode prompt (connect/stop TUN meminta password admin)."
 else

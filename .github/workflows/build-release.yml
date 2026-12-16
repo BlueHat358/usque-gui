@@ -73,6 +73,9 @@ jobs:
           cp packaging/polkit/id.bluehat.usque-gui.helper.policy packaging/polkit/49-usque-gui.rules.in "pkg/$PKG/packaging/polkit/"
           cp packaging/desktop/usque-gui-zt.desktop.in packaging/desktop/usque-gui.desktop "pkg/$PKG/packaging/desktop/"
           cp packaging/icons/usque-gui.svg packaging/icons/usque-gui-*.png "pkg/$PKG/packaging/icons/"
+          # VERSION root paket: skrip install mencatatnya ke
+          # /usr/lib/usque-gui/VERSION (deteksi beda versi F27).
+          echo "${GITHUB_REF_NAME#v}" > "pkg/$PKG/VERSION"
           cat > "pkg/$PKG/BACA-DULU.txt" <<EOF
           Usque GUI ${GITHUB_REF_NAME} — cara pakai
 
@@ -122,6 +125,7 @@ jobs:
           cp packaging/polkit/id.bluehat.usque-gui.helper.policy packaging/polkit/49-usque-gui.rules.in AppDir/usr/share/usque-gui/packaging/polkit/
           cp packaging/desktop/usque-gui-zt.desktop.in packaging/desktop/usque-gui.desktop AppDir/usr/share/usque-gui/packaging/desktop/
           cp packaging/icons/usque-gui.svg packaging/icons/usque-gui-*.png AppDir/usr/share/usque-gui/packaging/icons/
+          echo "${GITHUB_REF_NAME#v}" > AppDir/usr/share/usque-gui/VERSION
           cat > AppDir/usr/share/usque-gui/BACA-DULU.txt <<EOF
           Usque GUI ${GITHUB_REF_NAME} (AppImage) — cara pakai
 

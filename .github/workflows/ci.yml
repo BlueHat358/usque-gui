@@ -167,6 +167,7 @@ jobs:
             /usr/local/bin/usque-gui \
             /usr/local/bin/usque-helper \
             /usr/lib/usque-gui \
+            /usr/share/usque-gui \
             usque-helper.service \
             id.bluehat.usque-gui.helper.policy \
             49-usque-gui.rules \
@@ -182,6 +183,17 @@ jobs:
             grep -q -- "$path" scripts/uninstall-helper-dev.sh || { echo "::error::uninstall tidak mencakup: $path"; exit 1; }
           done
           echo "uninstall coverage OK"
+          # Install wajib memasang skrip ke share + mencatat VERSION
+          # (F27 Bug 1+2): GUI terpasang menemukan skrip uninstall
+          # dan versi komponen terpasang tercatat.
+          for needle in \
+            /usr/share/usque-gui/scripts/install-helper-dev.sh \
+            /usr/share/usque-gui/scripts/uninstall-helper-dev.sh \
+            /usr/lib/usque-gui/VERSION \
+            INSTALL_VERSION; do
+            grep -q -- "$needle" scripts/install-helper-dev.sh || { echo "::error::install tidak mencakup: $needle"; exit 1; }
+          done
+          echo "install share+VERSION coverage OK"
 
       - name: AUR PKGBUILD — .SRCINFO segar + namcap
         run: |

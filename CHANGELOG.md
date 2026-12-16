@@ -5,6 +5,66 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-16
+
+### Added
+
+- In-app OTA updates (Settings > Update): *Check for updates*
+  queries the latest GitHub release, shows the version and
+  release notes, and offers *Install update* / *Stay on this
+  version*. Download progress is shown, the asset (AppImage or
+  zip, matching how the app is running) is verified against the
+  release `.sha256` before anything is replaced or run, the
+  AppImage file is swapped atomically, installed components are
+  updated through the existing staging + one-password install,
+  and a *Restart now* button reopens the GUI on the new version.
+  Restarting the GUI alone never drops an active TUN session:
+  the helper daemon keeps it running and the new GUI adopts it.
+  An optional *check automatically on startup* toggle (off by
+  default, so no unsolicited traffic) only checks and notifies;
+  nothing ever downloads or installs without a click.
+- Safe update flow while TUN is connected: download + SHA256
+  verification happen while connected (the running process holds
+  the old inode), then a confirmation explains TUN will be
+  disconnected briefly. The main path disconnects with verified
+  cleanup, updates components + GUI, reconnects the same profile
+  automatically, and reports each stage; a failed reconnect is
+  reported honestly with a manual *Connect* path, never claimed
+  as success. *Update GUI only, components later* remains as a
+  secondary option. Installed components are never updated in
+  the middle of an active TUN session: the helper holds session
+  state and the recovery journal, restarting it risks cleanup
+  orphans, and the running core would stay on the old version
+  until reconnect anyway.
+
+### Fixed
+
+- Running a newer package directly (e.g. a fresh AppImage)
+  silently kept using the older installed helper/core. Install
+  now records the component version (`/usr/lib/usque-gui/VERSION`,
+  also reported in helper status), the GUI compares it with the
+  running package, and Home shows "Installed components vX, this
+  package vY" with an *Update installed components* button.
+  Older installs without a recorded version are detected too.
+  If the installed components are newer than the package, the
+  GUI says so and never downgrades silently.
+- Uninstall from the installed GUI failed with "uninstall script
+  not found in this package". Install now also copies the
+  scripts + packaging to `/usr/share/usque-gui/` (and discovery
+  looks there), and the GUI embeds the install/uninstall scripts
+  and packaging files as a second layer, staging them from the
+  binary when no package is found on disk. Uninstall (and helper
+  install) now works from every layout: AppImage, zip, installed
+  system GUI, or a lone binary. Uninstall also removes
+  `/usr/share/usque-gui`.
+- Launching `usque-gui` from several terminals created several
+  independent GUIs and tray icons. The GUI is now
+  single-instance (flock + Unix socket in `$XDG_RUNTIME_DIR`):
+  a second launch shows the existing window and exits. The
+  Zero Trust callback handler still forwards its token to the
+  running GUI, and a stale socket from a dead instance is taken
+  over cleanly.
+
 ## [0.1.4] - 2026-12-15
 
 ### Added

@@ -114,6 +114,33 @@ mkdir -p dist && cp target/release/usque-gui target/release/usque-helper usque-c
 6. Zero Trust: tambah akun, isi nama tim, tekan *Dapatkan token*,
    login di browser, setujui membuka Usque GUI, lalu *Register*.
 
+## Update
+
+Pengaturan > *Update* memeriksa rilis GitHub terbaru dari dalam
+aplikasi: versi + catatan rilis, *Install update* atau *Tetap di
+versi ini*, progress unduhan, verifikasi SHA256 terhadap checksum
+rilis sebelum apa pun diganti, lalu tombol *Restart sekarang*.
+Tidak perlu browser atau terminal, dan tidak ada yang terinstall
+tanpa klik kamu (periksa otomatis saat GUI dibuka bersifat
+opsional, bawaan mati, dan hanya memberi tahu).
+
+Selagi TUN terhubung, unduhan + verifikasi berjalan sambil kamu
+tetap online; install sesudahnya meminta konfirmasi karena TUN
+diputus sebentar: putuskan dengan cleanup terverifikasi, update
+komponen + GUI, sambung kembali profil yang sama otomatis, dan
+laporkan tiap tahap. Komponen terpasang tidak pernah diperbarui di
+tengah sesi TUN aktif — helper memegang state sesi dan journal
+pemulihan, me-restart-nya berisiko cleanup yatim, dan core yang
+berjalan tetap versi lama sampai reconnect. *Update GUI saja,
+komponen nanti* tersedia sebagai opsi sekunder; pemberitahuan
+komponen tertinggal tetap tampil sampai komponen diperbarui saat
+TUN putus. Restart GUI saja tidak pernah memutus TUN: daemon
+helper menjaga sesi dan GUI baru mengadopsinya.
+
+Bila kamu justru mengunduh paket baru manual dan menjalankannya
+langsung, Beranda mendeteksi helper/core terpasang yang lebih lama
+dan menawarkan *Perbarui komponen terpasang*.
+
 ## Arsitektur
 
 GUI (Rust, egui/glow) tidak pernah berjalan sebagai root. Perubahan

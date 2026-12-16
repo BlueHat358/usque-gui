@@ -65,6 +65,7 @@ pub fn plan_uninstall(facts: &UninstallFacts) -> Option<Vec<UninstallStep>> {
 pub fn uninstall_removed_paths(home: &Path, config_dir: &Path, cache_dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = [
         "/usr/lib/usque-gui",
+        "/usr/share/usque-gui",
         "/usr/local/bin/usque-core",
         "/usr/local/bin/usque-gui",
         "/usr/local/bin/usque-helper",
@@ -120,7 +121,7 @@ pub fn uninstall_confirmation_text(delete_config: bool) -> String {
     let mut text = String::from(
         "Uninstall akan menghapus dari sistem: daemon helper TUN, unit systemd \
          usque-helper, policy polkit, rule polkit tanpa-prompt, binary terpasang \
-         di /usr/lib/usque-gui (termasuk core terpasang usque-core yang dipakai \
+         di /usr/lib/usque-gui dan skrip/packaging di /usr/share/usque-gui (termasuk core terpasang usque-core yang dipakai \
          TUN), tautan /usr/local/bin/usque-gui, /usr/local/bin/usque-core, dan \
          /usr/local/bin/usque-helper bila ada, entri menu + ikon sistem, handler \
          callback Zero Trust sistem dan per-user \
@@ -205,6 +206,7 @@ mod tests {
         );
         for expected in [
             "/usr/lib/usque-gui",
+            "/usr/share/usque-gui",
             "/usr/local/bin/usque-core",
             "/usr/local/bin/usque-gui",
             "/usr/local/bin/usque-helper",

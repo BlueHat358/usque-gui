@@ -79,6 +79,17 @@ pub struct ProfileStore {
     /// field ini terbaca aktif.
     #[serde(default = "default_auto_reconnect")]
     pub auto_reconnect: bool,
+    /// F27: periksa update OTA otomatis saat GUI start. Bawaan
+    /// mati agar tidak ada trafik jaringan tak diminta; bila aktif
+    /// hanya memeriksa + memberi tahu, tidak pernah menginstall
+    /// tanpa klik user.
+    #[serde(default)]
+    pub check_updates_on_start: bool,
+    /// Versi update yang dipilih user "Tetap di versi ini":
+    /// pemeriksaan otomatis tidak menampilkannya lagi; pemeriksaan
+    /// manual tetap menampilkannya.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update_version: Option<String>,
 }
 
 fn default_auto_reconnect() -> bool {
@@ -92,6 +103,8 @@ impl Default for ProfileStore {
             profiles: Vec::new(),
             active_profile_id: None,
             auto_reconnect: true,
+            check_updates_on_start: false,
+            dismissed_update_version: None,
         }
     }
 }
@@ -387,6 +400,8 @@ pub fn migrate_legacy(
         accounts: vec![account],
         profiles: vec![profile],
         auto_reconnect: true,
+        check_updates_on_start: false,
+        dismissed_update_version: None,
     }
 }
 
@@ -547,6 +562,10 @@ mod tests {
         .unwrap();
         assert!(!off.auto_reconnect);
         assert!(ProfileStore::default().auto_reconnect);
+        // F27: cek update otomatis bawaan mati (tanpa trafik tak diminta).
+        assert!(!old.check_updates_on_start);
+        assert!(old.dismissed_update_version.is_none());
+        assert!(!ProfileStore::default().check_updates_on_start);
     }
 
     #[test]
