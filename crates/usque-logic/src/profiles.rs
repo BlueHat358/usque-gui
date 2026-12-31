@@ -8,6 +8,7 @@
 //! menunjuk `config.json` lama di root config dir).
 
 use crate::settings::Settings;
+use crate::watchdog::Sensitivity;
 use serde::{Deserialize, Serialize};
 
 /// Jenis akun WARP. WarpPlus = register lalu `account set <key>`;
@@ -79,6 +80,12 @@ pub struct ProfileStore {
     /// field ini terbaca aktif.
     #[serde(default = "default_auto_reconnect")]
     pub auto_reconnect: bool,
+    /// Sensitivitas watchdog auto-reconnect. Bawaan Santai
+    /// (ambang longgar anti false-positive, laporan lapangan
+    /// 31 Desember 2026); store lama tanpa field ini terbaca
+    /// Santai. Cepat = angka lama v0.1.4.
+    #[serde(default)]
+    pub auto_reconnect_sensitivity: Sensitivity,
     /// F27: periksa update OTA otomatis saat GUI start. Bawaan
     /// mati agar tidak ada trafik jaringan tak diminta; bila aktif
     /// hanya memeriksa + memberi tahu, tidak pernah menginstall
@@ -103,6 +110,7 @@ impl Default for ProfileStore {
             profiles: Vec::new(),
             active_profile_id: None,
             auto_reconnect: true,
+            auto_reconnect_sensitivity: Sensitivity::default(),
             check_updates_on_start: false,
             dismissed_update_version: None,
         }
@@ -400,6 +408,7 @@ pub fn migrate_legacy(
         accounts: vec![account],
         profiles: vec![profile],
         auto_reconnect: true,
+        auto_reconnect_sensitivity: Sensitivity::default(),
         check_updates_on_start: false,
         dismissed_update_version: None,
     }
@@ -562,6 +571,18 @@ mod tests {
         .unwrap();
         assert!(!off.auto_reconnect);
         assert!(ProfileStore::default().auto_reconnect);
+        // Sensitivitas bawaan Santai, termasuk store lama: ambang
+        // agresif v0.1.4 tidak lagi jadi bawaan (31 Des 2026).
+        assert_eq!(old.auto_reconnect_sensitivity, Sensitivity::Relaxed);
+        assert_eq!(
+            ProfileStore::default().auto_reconnect_sensitivity,
+            Sensitivity::Relaxed
+        );
+        let fast: ProfileStore = serde_json::from_str(
+            r#"{"accounts":[],"profiles":[],"active_profile_id":null,"auto_reconnect_sensitivity":"fast"}"#,
+        )
+        .unwrap();
+        assert_eq!(fast.auto_reconnect_sensitivity, Sensitivity::Fast);
         // F27: cek update otomatis bawaan mati (tanpa trafik tak diminta).
         assert!(!old.check_updates_on_start);
         assert!(old.dismissed_update_version.is_none());

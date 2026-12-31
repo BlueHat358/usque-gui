@@ -70,9 +70,10 @@ pub use update::{
     PackageForm, ReleaseAsset, ReleaseInfo, UpdateCheckError, Version, GITHUB_REPO,
 };
 pub use watchdog::{
-    backoff_secs, has_physical_default_route, is_traffic_stall, Watchdog, WatchdogAction,
-    WatchdogPhase, HEALTH_INTERVAL_SECS, MAX_RECONNECT_ATTEMPTS, STALL_WINDOW_SECS,
-    TRACE_TIMEOUT_SECS,
+    backoff_secs, has_physical_default_route, is_hard_stall, is_traffic_stall, rx_avg_bps,
+    stall_duration_secs, ReconnectReason, Sensitivity, TrafficObservation, Watchdog,
+    WatchdogAction, WatchdogParams, WatchdogPhase, HARD_STALL_SECS, MAX_RECONNECT_ATTEMPTS,
+    STALL_RX_MAX_BYTES, VETO_WINDOW_SECS,
 };
 pub use zt_callback::{
     desktop_entry_points_to, parse_callback, render_desktop_entry, validate_callback, ZtCallback,

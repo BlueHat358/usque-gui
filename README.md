@@ -41,14 +41,20 @@ capture.
 - **Traffic indicator**: live up/down rates and session totals in
   TUN mode, trace latency in Proxy mode.
 - **Auto-reconnect watchdog**: while connected, a trace health
-  check runs every 5 seconds (3-second timeout); two consecutive
-  failures — or a 5-second traffic stall (tx flowing, rx near
-  zero) plus one failed trace — reconnects the same profile
-  automatically (worst-case detection about 13 seconds, about 8
-  seconds via the stall fast path), up to 5 attempts with
-  5/15/30/60-second backoff. Toggleable in Settings, on by
-  default; a lost physical network (hotspot off) pauses it
-  without consuming attempts.
+  check plus traffic sampling watches for a genuinely stuck
+  tunnel (connected, but nothing flows) and reconnects the same
+  profile automatically, up to 5 attempts with 5/15/30/60-second
+  backoff. Sensitivity is configurable in Settings: *Relaxed*
+  (default) never drops a connection whose traffic is flowing —
+  average rx above 32 KB/s vetoes trace failures — needs 3
+  consecutive trace failures at low traffic (10-second interval,
+  5-second timeout) or a 10-second stall plus two failed
+  confirmation traces, and enforces a 5-minute cooldown after
+  each auto-reconnect that only a hard stall (rx zero for 15
+  seconds) can break. *Fast* keeps the old aggressive numbers
+  (detection in about 8-13 seconds). Toggleable, on by default;
+  a lost physical network (hotspot off) pauses it without
+  consuming attempts.
 - **Leveled diagnostics**: Error/Warning/Info/Debug log filters,
   copy/export, secret redaction everywhere.
 - **Clean uninstall**: from the GUI — stops the tunnel, removes the

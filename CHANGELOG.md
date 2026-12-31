@@ -5,6 +5,31 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-31
+
+### Fixed
+
+- Auto-reconnect was far too aggressive on a jittery hotspot
+  connection: it kept reconnecting, including in the middle of a
+  game (field report, 31 December 2026). The watchdog now has a
+  sensitivity setting in Settings, defaulting to *Relaxed*
+  (Santai), including for existing installs. In Relaxed mode
+  flowing receive traffic vetoes trace failures (average rx
+  above 32 KB/s over the last 10 seconds means the tunnel is
+  alive), the periodic trace runs every 10 seconds with a
+  5-second timeout and needs 3 consecutive failures at low
+  traffic, the stall fast path needs a 10-second stall plus two
+  failed confirmation traces, and after one auto-reconnect a
+  5-minute cooldown applies that only a hard stall (rx exactly
+  zero for 15 seconds while tx flows, plus a failed trace) can
+  break. *Fast* (Cepat) keeps the old v0.1.4 numbers for anyone
+  who prefers quick detection. Every reconnect decision now logs
+  its trigger (consecutive failures, average rx, stall duration)
+  at Info level, and every traffic veto at Debug level, so a
+  false positive can be diagnosed from the log. The on/off
+  toggle is unchanged. Updating from v0.1.6 via *Check for
+  updates* is also the first full end-to-end OTA update.
+
 ## [0.1.6] - 2026-12-16
 
 ### Fixed

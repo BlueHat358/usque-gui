@@ -33,16 +33,16 @@ use usque_logic::wizard::{
 use usque_logic::{
     apply_zt_h2_endpoints, classify_license_failure, classify_zero_trust_register_failure,
     connect_error_message, enrollment_url, format_bytes, format_rate, has_physical_default_route,
-    is_handshake_failure, is_traffic_stall, license_failure_key, license_notice, migrate_legacy,
+    is_handshake_failure, is_hard_stall, license_failure_key, license_notice, migrate_legacy,
     normalize_team_domain, parse_status_line, plan_attempts_for, plan_uninstall,
-    profile_switch_plan, rate_between, redact_secrets, render_filtered, session_total,
-    should_zt_next_attempt, transition, uninstall_confirmation_text, validate_jwt,
-    zero_trust_failure_advice, zt_attempt_snis, zt_attempts_failure_message,
+    profile_switch_plan, rate_between, redact_secrets, render_filtered, rx_avg_bps, session_total,
+    should_zt_next_attempt, stall_duration_secs, transition, uninstall_confirmation_text,
+    validate_jwt, zero_trust_failure_advice, zt_attempt_snis, zt_attempts_failure_message,
     zt_endpoint_v4_from_config, Account, AccountKind, Event, LicenseNotice, LogEntry, LogFilter,
-    LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory, Settings, StatusKind,
-    TraceInfo, TrafficRate, TrafficSample, Transport, UninstallFacts, UninstallStep, WarpStatus,
-    Watchdog, WatchdogAction, WatchdogPhase, Winner, ZtEnrollmentSession, HEALTH_INTERVAL_SECS,
-    STALL_WINDOW_SECS, TRACE_TIMEOUT_SECS, ZERO_TRUST_CONSOLE_COMMAND, ZERO_TRUST_SNI,
+    LogLevel, Mode, ProfileStore, ProxyBackend, ProxyType, RateHistory, Sensitivity, Settings,
+    StatusKind, TraceInfo, TrafficObservation, TrafficRate, TrafficSample, Transport,
+    UninstallFacts, UninstallStep, WarpStatus, Watchdog, WatchdogAction, WatchdogPhase, Winner,
+    ZtEnrollmentSession, VETO_WINDOW_SECS, ZERO_TRUST_CONSOLE_COMMAND, ZERO_TRUST_SNI,
 };
 
 /// Panduan mendapatkan team token Zero Trust: field nama tim,
@@ -330,6 +330,9 @@ pub struct UsqueApp {
     /// Keadaan jaringan fisik terakhir yang dilaporkan thread
     /// (dedupe log perubahan).
     watchdog_physical_up: bool,
+    /// Acuan waktu monoton watchdog (detik sejak GUI start) untuk
+    /// cooldown sesudah auto-reconnect.
+    watchdog_epoch: Instant,
     // Uninstall bersih dari GUI (F22).
     uninstall_confirm: bool,
     uninstall_delete_config: bool,
@@ -403,7 +406,7 @@ enum WatchdogMsg {
     /// dikirim agar GUI tersembunyi tidak dibangunkan berkala.
     Health {
         ok: bool,
-        stall: bool,
+        obs: TrafficObservation,
         physical_up: bool,
         latency_ms: Option<u64>,
         detail: String,
@@ -539,6 +542,7 @@ impl UsqueApp {
             test_skipped: false,
         };
         let wizard_step = resolve_resume_step(settings.wizard_step, &resume_facts);
+        let watchdog_sensitivity = store.auto_reconnect_sensitivity;
         let identity_phase = identity_initial_phase(&resume_facts);
         let mut app = UsqueApp {
             state: usque_logic::State::Disconnected,
@@ -653,7 +657,7 @@ impl UsqueApp {
             trace_latency_ms: None,
             trace_last_at: None,
             latency_rx: None,
-            watchdog: Watchdog::new(),
+            watchdog: Watchdog::with_sensitivity(watchdog_sensitivity),
             watchdog_rx: None,
             watchdog_stop: None,
             watchdog_cycle: Arc::new(AtomicBool::new(false)),
@@ -663,6 +667,7 @@ impl UsqueApp {
             watchdog_attempt_started: None,
             watchdog_backoff_until: None,
             watchdog_physical_up: true,
+            watchdog_epoch: Instant::now(),
             uninstall_confirm: false,
             uninstall_delete_config: false,
             uninstall_pending: false,
@@ -2337,13 +2342,15 @@ impl UsqueApp {
 
     // --- Watchdog auto-reconnect (F26) ---
     //
-    // Health check trace tiap 5 detik (timeout 3 detik) di thread
-    // pekerja; 2 gagal beruntun -> reconnect (deteksi terburuk
-    // ±13 detik). Jalur cepat stall: sampler trafik TUN 1 detik
-    // melihat tx bertambah tetapi rx nyaris nol selama 5 detik ->
-    // trace saat itu juga; gagal -> reconnect segera (±8 detik).
-    // Keputusan murni di usque_logic::watchdog; GUI mengeksekusi
-    // disconnect/connect profil aktif yang sama.
+    // Health check trace di thread pekerja + sampler trafik TUN
+    // 1 detik. Sensitivitas Santai (bawaan, anti false-positive
+    // laporan 31 Des 2026): trace 10 detik timeout 5 detik, veto
+    // trafik rx mengalir, 3 gagal beruntun trafik rendah atau
+    // stall 10 detik + 2 trace konfirmasi gagal -> reconnect,
+    // cooldown 5 menit sesudah reconnect (macet keras menembus).
+    // Cepat = angka lama v0.1.4. Keputusan murni di
+    // usque_logic::watchdog; GUI mengeksekusi disconnect/connect
+    // profil aktif yang sama.
 
     fn watchdog_enabled(&self) -> bool {
         self.store.auto_reconnect
@@ -2370,13 +2377,27 @@ impl UsqueApp {
         let mode = self.active_mode();
         let proxy_type = self.settings.proxy_type;
         let proxy_port = self.settings.proxy_port;
+        let sensitivity = self.store.auto_reconnect_sensitivity;
+        self.watchdog.set_sensitivity(sensitivity);
         std::thread::spawn(move || {
-            watchdog_worker(tx, stop_thread, cycle, mode, proxy_type, proxy_port)
+            watchdog_worker(
+                tx,
+                stop_thread,
+                cycle,
+                mode,
+                proxy_type,
+                proxy_port,
+                sensitivity,
+            )
         });
         self.watchdog_rx = Some(rx);
         self.watchdog_stop = Some(stop);
+        let params = sensitivity.params();
         self.push_log_debug(format!(
-            "watchdog aktif: trace tiap {HEALTH_INTERVAL_SECS} detik (timeout {TRACE_TIMEOUT_SECS} detik)"
+            "watchdog aktif ({}): trace tiap {} detik (timeout {} detik)",
+            sensitivity.label_id(),
+            params.health_interval_secs,
+            params.trace_timeout_secs
         ));
     }
 
@@ -2417,11 +2438,11 @@ impl UsqueApp {
             match msg {
                 WatchdogMsg::Health {
                     ok,
-                    stall,
+                    obs,
                     physical_up,
                     latency_ms,
                     detail,
-                } => self.on_watchdog_health(ok, stall, physical_up, latency_ms, detail),
+                } => self.on_watchdog_health(ok, obs, physical_up, latency_ms, detail),
                 WatchdogMsg::Tick => {}
             }
         }
@@ -2501,7 +2522,7 @@ impl UsqueApp {
                 let physical_up = physical_network_up();
                 self.on_watchdog_physical(physical_up);
                 match self.watchdog.on_backoff_elapsed() {
-                    WatchdogAction::StartReconnect { attempt } => {
+                    WatchdogAction::StartReconnect { attempt, .. } => {
                         self.watchdog_backoff_until = None;
                         self.push_log(format!("auto-reconnect: percobaan {attempt} dimulai"));
                         self.watchdog_connect_attempt();
@@ -2537,7 +2558,7 @@ impl UsqueApp {
     fn on_watchdog_health(
         &mut self,
         ok: bool,
-        stall: bool,
+        obs: TrafficObservation,
         physical_up: bool,
         latency_ms: Option<u64>,
         detail: String,
@@ -2559,10 +2580,15 @@ impl UsqueApp {
         } else if physical_up {
             self.push_log(format!(
                 "watchdog: trace gagal{} ({detail})",
-                if stall { " + stall trafik" } else { "" }
+                if obs.stall_secs > 0 {
+                    format!(" + stall trafik {} detik", obs.stall_secs)
+                } else {
+                    String::new()
+                }
             ));
         }
-        let action = self.watchdog.on_trace(ok, stall);
+        let now_secs = self.watchdog_epoch.elapsed().as_secs();
+        let action = self.watchdog.on_trace(ok, obs, now_secs);
         if !ok
             && physical_up
             && self.watchdog.phase() == WatchdogPhase::Suspect
@@ -2581,8 +2607,27 @@ impl UsqueApp {
                         Some("Jaringan fisik hilang, auto-reconnect ditunda…".into());
                 }
             }
-            WatchdogAction::StartReconnect { attempt } => {
+            WatchdogAction::StartReconnect { attempt, reason } => {
+                self.push_log(format!(
+                    "watchdog: keputusan reconnect ({}): {}",
+                    self.watchdog.sensitivity().label_id(),
+                    reason.describe_id()
+                ));
                 self.begin_watchdog_reconnect(attempt);
+            }
+            WatchdogAction::Vetoed { rx_avg_bps } => {
+                self.push_log_debug(format!(
+                    "watchdog: trace gagal diveto trafik sehat (rx rata-rata {rx_avg_bps} B/dtk); koneksi dianggap hidup"
+                ));
+                self.watchdog_status = None;
+            }
+            WatchdogAction::CooldownHeld { remaining_secs } => {
+                self.push_log(format!(
+                    "watchdog: koneksi bermasalah tetapi cooldown auto-reconnect masih {remaining_secs} detik; menunggu (macet keras tetap menembus)"
+                ));
+                self.watchdog_status = Some(format!(
+                    "Koneksi bermasalah; auto-reconnect ditahan cooldown {remaining_secs} detik…"
+                ));
             }
             WatchdogAction::ScheduleBackoff {
                 attempt,
@@ -2679,7 +2724,9 @@ impl UsqueApp {
         if !self.watchdog_reconnecting {
             return;
         }
-        let action = self.watchdog.on_reconnect_succeeded();
+        let action = self
+            .watchdog
+            .on_reconnect_succeeded(self.watchdog_epoch.elapsed().as_secs());
         self.watchdog_reconnecting = false;
         self.watchdog_attempt_started = None;
         self.watchdog_backoff_until = None;
@@ -4385,13 +4432,15 @@ fn physical_network_up() -> bool {
     }
 }
 
-/// Thread probe watchdog (F26): trace tiap 5 detik (timeout 3
-/// detik) + sampler trafik TUN 1 detik untuk jalur cepat stall.
-/// Hanya kejadian berarti yang dikirim ke GUI (trace gagal,
-/// jaringan fisik berubah, pulih sesudah gagal) agar jendela
-/// tersembunyi tidak dibangunkan repaint berkala (temuan m4).
-/// Selama siklus reconnect (`cycle`) thread hanya mengirim Tick
-/// 1 detik untuk timer backoff/deadline GUI.
+/// Thread probe watchdog (F26): trace berkala + sampler trafik
+/// TUN 1 detik. Angka mengikuti sensitivitas: Santai trace 10
+/// detik timeout 5 detik + veto trafik + stall 10 detik dengan
+/// trace konfirmasi; Cepat angka lama v0.1.4. Hanya kejadian
+/// berarti yang dikirim ke GUI (trace gagal, jaringan fisik
+/// berubah, pulih sesudah gagal) agar jendela tersembunyi tidak
+/// dibangunkan repaint berkala (temuan m4). Selama siklus
+/// reconnect (`cycle`) thread hanya mengirim Tick 1 detik untuk
+/// timer backoff/deadline GUI.
 fn watchdog_worker(
     tx: WakeTx<WatchdogMsg>,
     stop: Arc<AtomicBool>,
@@ -4399,7 +4448,9 @@ fn watchdog_worker(
     mode: Mode,
     proxy_type: ProxyType,
     proxy_port: u16,
+    sensitivity: Sensitivity,
 ) {
+    let params = sensitivity.params();
     let started = Instant::now();
     let mut last_probe: Option<Instant> = None;
     let mut last_tick = Instant::now();
@@ -4407,6 +4458,8 @@ fn watchdog_worker(
     let mut fail_streak_sent: u32 = 0;
     let mut samples: Vec<TrafficSample> = Vec::new();
     let mut last_sample = Instant::now() - Duration::from_secs(1);
+    // Pengamatan trafik terakhir (TUN); Proxy selalu default.
+    let mut obs = TrafficObservation::default();
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
@@ -4419,34 +4472,31 @@ fn watchdog_worker(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         }
-        // Sampler trafik TUN 1 detik (jalur cepat stall).
-        let mut stall_now = false;
+        // Sampler trafik TUN 1 detik: veto rx rata-rata, durasi
+        // stall, macet keras. Riwayat 20 detik cukup untuk
+        // jendela veto 10 detik + macet keras 15 detik.
         if mode == Mode::Tun && last_sample.elapsed() >= Duration::from_secs(1) {
             last_sample = Instant::now();
             if let Some(mut sample) = read_tun_traffic_sample() {
                 sample.at_ms = started.elapsed().as_millis() as u64;
                 samples.push(sample);
-                let window_ms = STALL_WINDOW_SECS * 1000;
-                samples.retain(|s| sample.at_ms.saturating_sub(s.at_ms) <= window_ms + 1000);
-                if let Some(old) = samples
-                    .iter()
-                    .find(|s| sample.at_ms.saturating_sub(s.at_ms) >= window_ms - 500)
-                {
-                    stall_now = is_traffic_stall(
-                        sample.rx_bytes.saturating_sub(old.rx_bytes),
-                        sample.tx_bytes.saturating_sub(old.tx_bytes),
-                    );
-                }
+                samples.retain(|s| sample.at_ms.saturating_sub(s.at_ms) <= 20_000);
+                obs = TrafficObservation {
+                    rx_avg_bps: rx_avg_bps(&samples, VETO_WINDOW_SECS),
+                    stall_secs: stall_duration_secs(&samples),
+                    hard_stall: is_hard_stall(&samples),
+                };
             }
         }
         let probe_due = last_probe
-            .map(|t| t.elapsed() >= Duration::from_secs(HEALTH_INTERVAL_SECS))
+            .map(|t| t.elapsed() >= Duration::from_secs(params.health_interval_secs))
             .unwrap_or(true);
-        // Jalur cepat: stall 5 detik memicu trace saat itu juga,
-        // tidak menunggu batas siklus 5 detik berikutnya.
-        let stall_probe = stall_now
+        // Jalur stall: stall mencapai jendela sensitivitas memicu
+        // trace saat itu juga (konfirmasi berjarak
+        // stall_confirm_gap_secs), tidak menunggu siklus berkala.
+        let stall_probe = obs.stall_secs >= params.stall_window_secs
             && last_probe
-                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .map(|t| t.elapsed() >= Duration::from_secs(params.stall_confirm_gap_secs))
                 .unwrap_or(true);
         if !probe_due && !stall_probe {
             std::thread::sleep(Duration::from_millis(100));
@@ -4460,7 +4510,7 @@ fn watchdog_worker(
             if physical_changed || fail_streak_sent > 0 {
                 tx.send(WatchdogMsg::Health {
                     ok: false,
-                    stall: false,
+                    obs: TrafficObservation::default(),
                     physical_up: false,
                     latency_ms: None,
                     detail: "jaringan fisik hilang".into(),
@@ -4470,11 +4520,11 @@ fn watchdog_worker(
         }
         let trace_started = Instant::now();
         let result = match mode {
-            Mode::Tun => trace_direct_once(Duration::from_secs(TRACE_TIMEOUT_SECS)),
+            Mode::Tun => trace_direct_once(Duration::from_secs(params.trace_timeout_secs)),
             Mode::Proxy => trace_via_proxy_once(
                 proxy_type,
                 proxy_port,
-                Duration::from_secs(TRACE_TIMEOUT_SECS),
+                Duration::from_secs(params.trace_timeout_secs),
             ),
         };
         let latency_ms = trace_started.elapsed().as_millis() as u64;
@@ -4493,7 +4543,7 @@ fn watchdog_worker(
             if fail_streak_sent > 0 || physical_changed {
                 tx.send(WatchdogMsg::Health {
                     ok: true,
-                    stall: false,
+                    obs,
                     physical_up: true,
                     latency_ms: Some(latency_ms),
                     detail: String::new(),
@@ -4504,7 +4554,7 @@ fn watchdog_worker(
             fail_streak_sent += 1;
             tx.send(WatchdogMsg::Health {
                 ok: false,
-                stall: stall_now,
+                obs,
                 physical_up: true,
                 latency_ms: Some(latency_ms),
                 detail,
@@ -6634,11 +6684,11 @@ impl UsqueApp {
         ui.separator();
         ui.heading("Auto-reconnect");
         ui.label(
-            "Watchdog memeriksa kesehatan koneksi saat terhubung: trace \
-             tiap 5 detik, dan stall trafik (tx jalan, rx nyaris nol 5 \
-             detik) memicu trace saat itu juga. Koneksi macet disambung \
-             ulang otomatis, maksimum 5 percobaan dengan backoff. \
-             Pengaturan global, berlaku semua profil.",
+            "Watchdog memeriksa kesehatan koneksi saat terhubung dan \
+             menyambung ulang profil yang sama bila koneksi benar-benar \
+             macet (terhubung tetapi trafik tidak mengalir), maksimum 5 \
+             percobaan dengan backoff. Pengaturan global, berlaku semua \
+             profil.",
         );
         let mut auto_reconnect = self.store.auto_reconnect;
         if ui
@@ -6653,6 +6703,40 @@ impl UsqueApp {
             } else {
                 self.push_log("auto-reconnect dimatikan".into());
                 self.cancel_watchdog();
+            }
+        }
+        ui.label("Sensitivitas:");
+        let mut sensitivity = self.store.auto_reconnect_sensitivity;
+        let santai = ui
+            .radio_value(
+                &mut sensitivity,
+                Sensitivity::Relaxed,
+                "Santai (disarankan): trafik yang mengalir tidak pernah diputus; \
+                 reconnect hanya saat macet nyata, jeda minimal 5 menit \
+                 antar auto-reconnect",
+            )
+            .changed();
+        let cepat = ui
+            .radio_value(
+                &mut sensitivity,
+                Sensitivity::Fast,
+                "Cepat: deteksi sekitar 8-13 detik seperti versi lama; \
+                 bisa reconnect saat jaringan sekadar lambat/jitter",
+            )
+            .changed();
+        if santai || cepat {
+            self.store.auto_reconnect_sensitivity = sensitivity;
+            self.persist_store();
+            self.push_log(format!(
+                "sensitivitas auto-reconnect: {}",
+                sensitivity.label_id()
+            ));
+            self.watchdog.set_sensitivity(sensitivity);
+            // Thread probe memakai angka sensitivitas saat start:
+            // mulai ulang agar angka baru berlaku seketika.
+            if self.watchdog_rx.is_some() && !self.watchdog_reconnecting {
+                self.stop_watchdog_thread();
+                self.start_watchdog();
             }
         }
         ui.separator();
@@ -7600,7 +7684,9 @@ mod tray_window_tests {
 
     #[test]
     #[allow(clippy::field_reassign_with_default)]
-    fn watchdog_two_trace_failures_start_reconnect_cycle() {
+    fn watchdog_three_trace_failures_start_reconnect_cycle() {
+        // Sensitivitas bawaan Santai: 3 trace gagal beruntun
+        // trafik rendah baru reconnect (bukan 2 seperti v0.1.4).
         let mut app = UsqueApp::default();
         app.store = ProfileStore::default();
         app.wizard_active = false;
@@ -7609,15 +7695,22 @@ mod tray_window_tests {
             since_unix: 1,
         };
         app.mode = Mode::Proxy;
-        // Satu kegagalan sesaat tanpa stall: belum reconnect.
-        app.on_watchdog_health(false, false, true, Some(3000), "timeout".into());
+        let low = TrafficObservation {
+            rx_avg_bps: Some(120),
+            stall_secs: 0,
+            hard_stall: false,
+        };
+        app.on_watchdog_health(false, low, true, Some(5000), "timeout".into());
+        app.on_watchdog_health(false, low, true, Some(5000), "timeout".into());
         assert!(!app.watchdog_reconnecting);
         assert_eq!(app.watchdog.phase(), WatchdogPhase::Suspect);
-        // Kegagalan kedua beruntun: siklus reconnect dimulai dan
-        // sesi macet diputuskan.
-        app.on_watchdog_health(false, false, true, Some(3000), "timeout".into());
+        app.on_watchdog_health(false, low, true, Some(5000), "timeout".into());
         assert!(app.watchdog_reconnecting);
         assert!(app.watchdog_status.is_some());
+        // Alasan keputusan tercatat di log Info.
+        assert!(app.log.iter().any(|l| l
+            .text
+            .contains("keputusan reconnect (Santai): trace gagal 3x")));
         // Disconnect proxy sinkron selesai; poll berikutnya connect
         // percobaan (ditolak: belum ada akun) -> backoff, bukan loop.
         app.poll_watchdog();
@@ -7632,7 +7725,7 @@ mod tray_window_tests {
 
     #[test]
     #[allow(clippy::field_reassign_with_default)]
-    fn watchdog_stall_failure_reconnects_immediately() {
+    fn watchdog_stall_needs_confirmation_and_healthy_traffic_vetoes() {
         let mut app = UsqueApp::default();
         app.store = ProfileStore::default();
         app.wizard_active = false;
@@ -7641,8 +7734,31 @@ mod tray_window_tests {
             since_unix: 1,
         };
         app.mode = Mode::Tun;
-        // Jalur cepat stall: satu trace gagal + stall = reconnect.
-        app.on_watchdog_health(false, true, true, Some(3000), "timeout".into());
+        // Trafik game mengalir: trace gagal diveto, tidak reconnect.
+        let flowing = TrafficObservation {
+            rx_avg_bps: Some(64 * 1024),
+            stall_secs: 0,
+            hard_stall: false,
+        };
+        for _ in 0..4 {
+            app.on_watchdog_health(false, flowing, true, Some(5000), "timeout".into());
+        }
+        assert!(!app.watchdog_reconnecting);
+        assert_eq!(app.watchdog.phase(), WatchdogPhase::Healthy);
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.text.contains("diveto trafik sehat")));
+        // Stall 10 detik: trace gagal pertama belum reconnect,
+        // trace konfirmasi gagal kedua baru reconnect.
+        let stalled = TrafficObservation {
+            rx_avg_bps: Some(10),
+            stall_secs: 10,
+            hard_stall: false,
+        };
+        app.on_watchdog_health(false, stalled, true, Some(5000), "timeout".into());
+        assert!(!app.watchdog_reconnecting);
+        app.on_watchdog_health(false, stalled, true, Some(5000), "timeout".into());
         assert!(app.watchdog_reconnecting);
         app.cancel_watchdog();
     }

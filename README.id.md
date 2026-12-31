@@ -43,14 +43,20 @@ token otomatis.
 - **Indikator trafik**: laju unduh/unggah dan total sesi di mode
   TUN, latensi trace di mode Proxy.
 - **Watchdog auto-reconnect**: saat terhubung, trace kesehatan
-  berjalan tiap 5 detik (timeout 3 detik); dua kegagalan beruntun
-  — atau stall trafik 5 detik (tx jalan, rx nyaris nol) plus satu
-  trace gagal — menyambung ulang profil yang sama otomatis
-  (deteksi terburuk sekitar 13 detik, sekitar 8 detik lewat jalur
-  cepat stall), maksimum 5 percobaan dengan backoff 5/15/30/60
-  detik. Bisa dimatikan di Pengaturan, bawaan aktif; jaringan
-  fisik hilang (hotspot mati) menundanya tanpa menghabiskan
-  percobaan.
+  plus sampler trafik mengawasi tunnel yang benar-benar macet
+  (terhubung tetapi trafik tidak mengalir) dan menyambung ulang
+  profil yang sama otomatis, maksimum 5 percobaan dengan backoff
+  5/15/30/60 detik. Sensitivitas bisa diatur di Pengaturan:
+  *Santai* (bawaan) tidak pernah memutus koneksi yang trafiknya
+  mengalir — rx rata-rata di atas 32 KB/detik memveto kegagalan
+  trace — perlu 3 trace gagal beruntun saat trafik rendah
+  (interval 10 detik, timeout 5 detik) atau stall 10 detik plus
+  dua trace konfirmasi gagal, dan ada cooldown 5 menit sesudah
+  tiap auto-reconnect yang hanya ditembus macet keras (rx nol
+  total 15 detik). *Cepat* mempertahankan angka agresif lama
+  (deteksi sekitar 8-13 detik). Bisa dimatikan, bawaan aktif;
+  jaringan fisik hilang (hotspot mati) menundanya tanpa
+  menghabiskan percobaan.
 - **Diagnostik berlevel**: filter log Error/Warning/Info/Debug,
   salin/ekspor, redaksi rahasia di semua tempat.
 - **Uninstall bersih**: dari GUI — memutus tunnel, mencabut helper,
